@@ -5,16 +5,17 @@
  * frame can't jump. Split from gsapRuntimeBridge, which owns the shared
  * group-tween resolution used by the drag/resize/rotate intercepts.
  */
-import type { GsapAnimation } from "@hyperframes/core/gsap-parser";
+import type { GsapAnimation, PropertyGroupName } from "@hyperframes/core/gsap-parser";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import { clearStudioBoxSize } from "../components/editor/manualEdits";
 import {
   STUDIO_ORIGINAL_BOX_HEIGHT_ATTR,
   STUDIO_ORIGINAL_BOX_WIDTH_ATTR,
 } from "../components/editor/manualEditsTypes";
-import { setElementGsapPosition, setElementGsapScale } from "../utils/elementGsap";
+import { setElementGsapPosition, setElementGsapSize } from "../utils/elementGsap";
 import { usePlayerStore } from "../player/store/playerStore";
 import { readGsapProperty } from "./gsapRuntimeReaders";
+import type { LayoutBox } from "../components/editor/manualEditsDom";
 import {
   commitStaticGsapPosition,
   commitStaticGsapSize,
@@ -23,8 +24,13 @@ import {
   findSizeSetAnimation,
 } from "./gsapDragCommit";
 import type { GsapDragCommitCallbacks } from "./gsapDragCommit";
-import { computeDraggedGsapPosition, restoreDragOffset } from "./draggedGsapPosition";
+import {
+  computeDraggedGsapPosition,
+  restoreDragOffset,
+  type DragStamp,
+} from "./draggedGsapPosition";
 import { pickClosestToPlayhead, readGsapPositionFromIframe } from "./gsapPositionDetection";
+import { editMoment } from "./editMoment";
 import { commitWholePropertyOffset } from "./gsapWholePropertyOffsetCommit";
 import { commitGsapPositionFromDrag } from "./gsapDragPositionCommit";
 import { resolveTweenDuration } from "../utils/globalTimeCompiler";
@@ -39,9 +45,13 @@ import {
 } from "./gsapEditOutcome";
 import { commitValueAtPlayhead } from "./gsapValueAtPlayhead";
 import { preflightGsapResizeIntercept, resizeRoute } from "./gsapResizePreflight";
+import { singleKeyTweenMutation } from "./useEnableKeyframes";
+import { drawFramePosition, sealedScaleFrame } from "./scaleDropOnFrame";
+import { correctOnElement, correctOnFrame, dropPointOf } from "./scaleDropPoint";
 
 const SIZE_PROPS = new Set(["width", "height"]);
 const POSITION_XY = new Set(["x", "y"]);
+const MOVED_OR_SIZED = new Set(["x", "y", "xPercent", "yPercent", "width", "height"]);
 
 /**
  * The element's box before the resize draft ran, in CSS pixels.
@@ -63,11 +73,24 @@ function originalBoxSize(
   return Number.isFinite(inline) && inline > 0 ? inline : null;
 }
 
-/** The box's width and height before the draft, for a size tween that animates only one. */
-function preGestureBoxSize(el: HTMLElement): Record<string, number> {
-  const width = originalBoxSize(el, STUDIO_ORIGINAL_BOX_WIDTH_ATTR, "width");
-  const height = originalBoxSize(el, STUDIO_ORIGINAL_BOX_HEIGHT_ATTR, "height");
-  return { ...(width != null && { width }), ...(height != null && { height }) };
+const BOX_SIDES = [
+  ["width", STUDIO_ORIGINAL_BOX_WIDTH_ATTR],
+  ["height", STUDIO_ORIGINAL_BOX_HEIGHT_ATTR],
+] as const;
+
+/** The box's width and height before the draft. A sealed frame's draft marks the frame's element,
+ *  not the stand-in, so there it is the box this resize started from. */
+function preGestureBoxSize(
+  selection: DomEditSelection,
+  started: LayoutBox | null | undefined,
+  el: HTMLElement | null = selection.element,
+): Record<string, number> {
+  const box: Record<string, number> = {};
+  for (const [side, attr] of BOX_SIDES) {
+    const value = originalBoxSize(el, attr, side) ?? (started?.[side] || null);
+    if (value != null) box[side] = value;
+  }
+  return box;
 }
 
 /** A size write at the playhead. When the same tween animates position, the resize's anchor move
@@ -78,7 +101,7 @@ export async function commitSizeAtPlayhead(
   size: Record<string, number>,
   iframe: HTMLIFrameElement | null,
   dragOffset: { x: number; y: number } | undefined,
-  callbacks: GsapDragCommitCallbacks,
+  callbacks: GsapDragCommitCallbacks & { startBox?: LayoutBox | null },
 ): Promise<GsapEditOutcome> {
   const selector = selectorFromSelection(selection);
   const moves = !!dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0) && !!selector;
@@ -88,6 +111,7 @@ export async function commitSizeAtPlayhead(
           selection.element,
           dragOffset,
           readGsapPositionFromIframe(iframe, selector) ?? { x: 0, y: 0 },
+          callbacks.stamp,
         )
       : null;
   const written = await commitValueAtPlayhead(
@@ -99,13 +123,45 @@ export async function commitSizeAtPlayhead(
     {
       label: "Resize",
       backfill: {
-        ...preGestureBoxSize(selection.element),
+        ...preGestureBoxSize(selection, callbacks.startBox),
         ...(anchor && { x: anchor.baseGsapX, y: anchor.baseGsapY }),
       },
-      ...(anchor && { beforeReload: () => restoreDragOffset(selection.element) }),
+      ...(anchor && { beforeReload: () => restoreDragOffset(selection.element, callbacks.stamp) }),
     },
   );
   return written.status === "persisted" && anchor ? { ...written, ownsDragOffset: true } : written;
+}
+
+/** A keyed size is GSAP's at every time; the gesture's draft, re-applied after each seek, would pin it there. */
+function handOverDraftSize(
+  selection: DomEditSelection,
+  written: GsapEditOutcome,
+  size: Record<string, number>,
+  draw: <T>(run: () => T) => T,
+): GsapEditOutcome {
+  const { width, height } = size;
+  if (written.status !== "persisted" || width == null || height == null) return written;
+  draw(() => {
+    clearStudioBoxSize(selection.element);
+    setElementGsapSize(selection.element, width, height);
+  });
+  return written;
+}
+
+/** Under auto-record, a keyframed element's first resize is a size key at the playhead, held at all times. */
+function firstSizeKey(
+  selection: DomEditSelection,
+  size: { width: number; height: number },
+  resizeGroup: PropertyGroupName,
+  animations: GsapAnimation[],
+  currentTime: number,
+): Record<string, unknown> | null {
+  const { autoKeyframeEnabled } = usePlayerStore.getState();
+  const keyframed = animations.some(
+    (a) => a.keyframes && animationWritesAnyProperty(a, MOVED_OR_SIZED),
+  );
+  if (resizeGroup !== "size" || !autoKeyframeEnabled || !keyframed) return null;
+  return singleKeyTweenMutation(selection, size, currentTime);
 }
 
 /**
@@ -126,6 +182,7 @@ function tweenUsesScaleLonghands(anim: GsapAnimation | null): boolean {
 
 // ── Resize intercept ──────────────────────────────────────────────────────
 
+// The resize is centre-anchored, so a scale that cannot reproduce the dragged size splits the gap evenly.
 // fallow-ignore-next-line complexity
 export async function tryGsapResizeIntercept(
   selection: DomEditSelection,
@@ -136,8 +193,12 @@ export async function tryGsapResizeIntercept(
   fetchFallbackAnimations?: () => Promise<GsapAnimation[]>,
   dragOffset?: { x: number; y: number },
   draw: <T>(run: () => T) => T = (run) => run(),
+  stamp?: DragStamp,
+  startBoxRead: Promise<LayoutBox | null> | LayoutBox | null = null,
 ): Promise<GsapEditOutcome> {
+  const moment = editMoment(stamp);
   const fetchedAnimations = fetchFallbackAnimations ? await fetchFallbackAnimations() : [];
+  const startBox = await startBoxRead;
   const outcome = preflightGsapResizeIntercept(selection, animations, iframe, fetchedAnimations);
   if (outcome.status === "blocked") return outcome;
   const { allKnownAnimations, resizeGroup, resizeProperties, workingAnimations } = resizeRoute(
@@ -156,6 +217,7 @@ export async function tryGsapResizeIntercept(
     selection,
     commitMutation,
     postSplitFetch,
+    moment.time,
   );
 
   const anim =
@@ -170,10 +232,16 @@ export async function tryGsapResizeIntercept(
     size,
   });
   if (!anim || isInstantHold(anim)) {
+    const sized = { width: roundToLayoutPx(size.width), height: roundToLayoutPx(size.height) };
     const scriptWritesSize = allKnownAnimations.some((a) =>
       animationWritesAnyProperty(a, SIZE_PROPS),
     );
-    if (!scriptWritesSize) return { status: "element-size" };
+    if (!scriptWritesSize) {
+      const firstKey = firstSizeKey(selection, sized, resizeGroup, workingAnimations, moment.time);
+      if (!firstKey) return { status: "element-size" };
+      await commitMutation(selection, firstKey, { label: "Resize", softReload: true });
+      return handOverDraftSize(selection, { status: "persisted" }, sized, draw);
+    }
     const sel = selectorFromSelection(selection) ?? writeTargetSelector(selection);
     if (!sel) return { status: "blocked", reason: "no-selector" };
     // A scale hold is not a size hold.
@@ -191,8 +259,7 @@ export async function tryGsapResizeIntercept(
         ? (anim ?? findSizeSetAnimation(workingAnimations, sel, selection.element))
         : findSizeSetAnimation(workingAnimations, sel, selection.element);
 
-    // Keyframe the size only when a real tween already animates it, as move and
-    // rotate do; a fade or a slide on the element gets a plain size.
+    // Keyframe the size when a real tween already animates it; a static size set stays a set.
     if (resizeGroup === "size") {
       const animatedTween = pickClosestToPlayhead(
         workingAnimations.filter(
@@ -201,14 +268,24 @@ export async function tryGsapResizeIntercept(
             resolveTweenDuration(a) > 0 &&
             animationWritesAnyProperty(a, resizeProperties),
         ),
+        moment.time,
       );
       if (animatedTween) {
         logResize("intercept-route", { route: "keyframed-size", tweenId: animatedTween.id });
-        const sized = { width: roundToLayoutPx(size.width), height: roundToLayoutPx(size.height) };
-        return commitSizeAtPlayhead(selection, animatedTween, sized, iframe, dragOffset, {
-          commitMutation,
-          fetchAnimations: fetchFallbackAnimations,
-        });
+        const written = await commitSizeAtPlayhead(
+          selection,
+          animatedTween,
+          sized,
+          iframe,
+          dragOffset,
+          {
+            commitMutation,
+            fetchAnimations: fetchFallbackAnimations,
+            stamp,
+            startBox,
+          },
+        );
+        return handOverDraftSize(selection, written, sized, draw);
       }
     }
 
@@ -228,8 +305,9 @@ export async function tryGsapResizeIntercept(
     return { status: "blocked", reason: "source-uneditable", detail: "zero-duration-tween" };
   }
 
-  const { activeKeyframePct, setActiveKeyframePct } = usePlayerStore.getState();
-  const pct = activeKeyframePct ?? computeCurrentPercentage(selection, anim);
+  const { setActiveKeyframePct } = usePlayerStore.getState();
+  const activeKeyframePct = moment.keyframePct;
+  const pct = activeKeyframePct ?? computeCurrentPercentage(selection, anim, moment.time);
   const selector = selectorFromSelection(selection);
 
   let resizeProps: Record<string, number>;
@@ -254,8 +332,9 @@ export async function tryGsapResizeIntercept(
     // sent almost every element to the fallback below: a 630px chip scaled by
     // 630/200, landing over three times the size it was dropped at, and worse
     // on the next drag because the wrong scale then counted as its live one.
-    const cssW = originalBoxSize(el, STUDIO_ORIGINAL_BOX_WIDTH_ATTR, "width") ?? 200;
-    const cssH = originalBoxSize(el, STUDIO_ORIGINAL_BOX_HEIGHT_ATTR, "height") ?? cssW;
+    const box = preGestureBoxSize(selection, startBox, el);
+    const cssW = box.width ?? 200;
+    const cssH = box.height ?? cssW;
     // `size` is the draft's CSS box; on screen it is multiplied by the element's
     // LIVE scale (the draft divides the cursor delta by it — see
     // resolveDomEditResizeGesture). The committed keyframe REPLACES that live
@@ -309,22 +388,15 @@ export async function tryGsapResizeIntercept(
     committedScale = useScaleLonghands
       ? { x: newScaleX, y: newScaleY }
       : { x: newScaleX, y: newScaleX };
-    // Where the user DROPPED the box: the draft (anchor-pinned to the
-    // gesture-start top-left) is still applied here, so this rect is exactly
-    // what the preview showed at release. The committed scale renders around
-    // the element CENTER instead — the finalize step below measures that
-    // difference and compensates, so release matches the drop pixel-for-pixel
-    // regardless of live scale or repeat resizes.
-    if (el) {
-      const dropRect = draw(() => el.getBoundingClientRect());
-      scaleDraftDropPoint = { x: dropRect.x, y: dropRect.y };
-    }
+    // Where the user DROPPED the box: the draft is still applied, so this is what the preview showed
+    // at release. The finalize step below moves the committed scale's box onto it.
+    scaleDraftDropPoint = await dropPointOf(el, selection.element, draw);
   } else {
     resizeProps = {
       width: roundToLayoutPx(size.width),
       height: roundToLayoutPx(size.height),
     };
-    resizeBackfill = preGestureBoxSize(selection.element);
+    resizeBackfill = preGestureBoxSize(selection, startBox);
   }
   // Finalize a scale-route commit: tear down the gesture's inline width/height
   // draft (leaving it applied compounds with the committed scale — the element
@@ -333,71 +405,42 @@ export async function tryGsapResizeIntercept(
   // it lands back on the drop point. The compensation only applies to a STATIC
   // position (a `tl.set` hold or none) — a keyframed position path has no
   // single anchor to preserve, so it keeps the plain center-scale behavior.
-  // The size route commits the same width/height channels the draft wrote, so
-  // it needs none of this.
-  // ponytail: for a 3D-rotated element the rects are AABBs, so the anchor is
-  // approximate rather than corner-exact.
+  // The size route hands its draft to GSAP itself (handOverDraftSize).
+  // ponytail: the centre of an AABB is exact for any 2D transform; under
+  // perspective it is approximate.
   // fallow-ignore-next-line complexity
   const finalizeScaleResizeCommit = async (): Promise<boolean> => {
-    // Only the scale route captures the element, so a null draft means this
-    // resize took the size route and never moved anything: the drop point is
-    // the drag's to settle, not ours.
-    if (!scaleDraftEl) return false;
+    // Only the scale route captures the element (sealed: its frame's), so without one this
+    // resize took the size route and never moved anything: the drop point is the drag's to settle.
+    const frame = scaleDraftEl ? null : sealedScaleFrame(selection.element);
+    if (!scaleDraftEl && !frame) return false;
     const draftEl = scaleDraftEl;
     if (!scaleDraftDropPoint || !selector) {
-      draw(() => clearStudioBoxSize(draftEl));
+      draw(() => clearStudioBoxSize(draftEl ?? selection.element));
       return false;
     }
     const dropPoint = scaleDraftDropPoint;
-    const measured = draw(() => {
-      clearStudioBoxSize(draftEl);
-      // Draw the committed scale before measuring: on a first resize the timeline has not re-seeked yet,
-      // so the box would read at its natural size and the correction would be skipped.
-      if (committedScale) {
-        setElementGsapScale(draftEl, committedScale.x, committedScale.y);
-      }
-      // Measure from the pre-gesture position: the scale route never saves the draft's translation, and
-      // the position write composes the residual onto that same base.
+    const nextResizeReadsItsSizeFrom = draftEl ?? selection.element;
+    draw(() => clearStudioBoxSize(nextResizeReadsItsSizeFrom));
+    // Measure from the pre-gesture position: the scale route never saves the draft's translation, and
+    // the position write composes the residual onto that same base.
+    const preGesture = () => {
       const gsapPos = readGsapPositionFromIframe(iframe, selector) ?? { x: 0, y: 0 };
       const { baseGsapX, baseGsapY } = computeDraggedGsapPosition(
         selection.element,
         { x: 0, y: 0 },
         gsapPos,
+        stamp,
       );
-      const base = { x: baseGsapX, y: baseGsapY };
-      setElementGsapPosition(draftEl, base.x, base.y);
-      const post = draftEl.getBoundingClientRect();
-      const residual = { x: dropPoint.x - post.x, y: dropPoint.y - post.y };
-      if (!Number.isFinite(residual.x) || !Number.isFinite(residual.y)) return null;
-      if (Math.abs(residual.x) < 0.5 && Math.abs(residual.y) < 0.5) {
-        logResize("scale-finalize", { skipped: "already-on-drop-point", residual, base });
-        // Settled, with nothing to write. Still ours: forwarding the drag offset
-        // on top would move the box off the point it is already sitting on.
-        return "settled" as const;
-      }
-      // The ONE corrected position — rounded once so the live runtime and the
-      // persisted file agree exactly (commitStaticGsapPosition composes the same
-      // rounded value from this delta).
-      const corrected = {
-        x: roundTo3(base.x + residual.x),
-        y: roundTo3(base.y + residual.y),
-      };
-      logResize("scale-finalize", {
-        dropPoint,
-        post: { x: post.x, y: post.y },
-        residual,
-        gsapPos,
-        base,
-        corrected,
-      });
-      // Correct the live box in the same task as the measurement, so no frame shows it off the drop
-      // point while the position write is in flight.
-      setElementGsapPosition(draftEl, corrected.x, corrected.y);
-      return { base, corrected };
-    });
+      return { base: { x: baseGsapX, y: baseGsapY }, gsapPos };
+    };
+    const measured = draftEl
+      ? draw(() => correctOnElement(draftEl, committedScale, dropPoint, preGesture()))
+      : await correctOnFrame(frame!, committedScale ?? { x: 1, y: 1 }, dropPoint, preGesture());
     if (measured === null) return false;
+    // Already on the drop point, and still ours: forwarding the drag offset would move it off.
     if (measured === "settled") return true;
-    const { base, corrected } = measured;
+    const { base, corrected, residual } = measured;
     // Re-fetch: the scale commit above just rewrote the script, so the caller's
     // animation list (and its ids) may be stale for the position lookup.
     const currentAnimations = fetchFallbackAnimations
@@ -417,13 +460,21 @@ export async function tryGsapResizeIntercept(
       currentAnimations.filter(
         (a) => a.propertyGroup === "position" && !isInstantHold(a) && resolveTweenDuration(a) > 0,
       ),
+      moment.time,
     );
     if (positionTween) {
+      // A sub-pixel correction is not worth a keyframe in an authored tween.
+      if (Math.abs(residual.x) < 0.5 && Math.abs(residual.y) < 0.5) {
+        if (draftEl) draw(() => setElementGsapPosition(draftEl, base.x, base.y));
+        else await drawFramePosition(frame!, base);
+        return true;
+      }
       logResize("scale-finalize", { route: "position-keyframe", tweenId: positionTween.id });
       assertGsapEditPersisted(
         await commitGsapPositionFromDrag(selection, positionTween, delta, base, iframe, {
           commitMutation,
           fetchAnimations: fetchFallbackAnimations,
+          stamp,
         }),
       );
       return true;
@@ -432,6 +483,7 @@ export async function tryGsapResizeIntercept(
     await commitStaticGsapPosition(selection, delta, base, selector, existingSet, {
       commitMutation,
       fetchAnimations: fetchFallbackAnimations,
+      stamp,
     });
     return true;
   };
@@ -450,18 +502,35 @@ export async function tryGsapResizeIntercept(
       { commitMutation, fetchAnimations: fetchFallbackAnimations },
       "Resize animation",
     );
-    return { status: "persisted", ownsDragOffset: await finalizeScaleResizeCommit() };
+    return {
+      status: "persisted",
+      ownsDragOffset: await finalizeScaleResizeCommit(),
+      ...(resizeGroup === "scale" && { savedAsScale: true }),
+    };
   }
 
-  const callbacks = { commitMutation, fetchAnimations: fetchFallbackAnimations };
-  if (resizeGroup === "size")
-    return commitSizeAtPlayhead(selection, anim, resizeProps, iframe, dragOffset, callbacks);
+  const callbacks = { commitMutation, fetchAnimations: fetchFallbackAnimations, stamp, startBox };
+  if (resizeGroup === "size") {
+    const written = await commitSizeAtPlayhead(
+      selection,
+      anim,
+      resizeProps,
+      iframe,
+      dragOffset,
+      callbacks,
+    );
+    return handOverDraftSize(selection, written, resizeProps, draw);
+  }
   const written = await commitValueAtPlayhead(selection, anim, resizeProps, iframe, callbacks, {
     label: "Resize",
     backfill: resizeBackfill,
   });
   if (written.status !== "persisted") return written;
-  return { status: "persisted", ownsDragOffset: await finalizeScaleResizeCommit() };
+  return {
+    status: "persisted",
+    ownsDragOffset: await finalizeScaleResizeCommit(),
+    savedAsScale: true,
+  };
 }
 
 // ── Rotation intercept ────────────────────────────────────────────────────

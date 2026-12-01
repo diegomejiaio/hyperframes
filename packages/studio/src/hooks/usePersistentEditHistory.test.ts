@@ -62,7 +62,7 @@ async function studio({ withHistory = true } = {}) {
   const file = () => readFileSync(join(dir, "index.html"), "utf8");
   const save = (content: string) => writeFileSync(join(dir, "index.html"), content);
   const readFile = async (path: string) => readFileSync(join(dir, path), "utf8");
-  return { dir, hook: () => hook, file, save, readFile };
+  return { dir, history, hook: () => hook, file, save, readFile };
 }
 
 it("an edit Studio saved is undone and redone by the project's history, with the preview's before and after", async () => {
@@ -83,6 +83,7 @@ it("an edit Studio saved is undone and redone by the project's history, with the
     undoes: expect.any(String),
     paths: ["index.html"],
     files: { "index.html": { previous: "B", restored: "A" } },
+    revision: expect.any(Number),
   });
   expect(file()).toBe("A");
 
@@ -317,8 +318,12 @@ it("refuses a second press whose edit is undone once an edit was made after the 
     return run;
   };
   const press = () => hook().undo({ readFile, claimedAfter: atKey, serialize });
-  const presses = Promise.all([press(), press()]);
-  await vi.waitFor(() => expect(file()).toBe("B"));
+  const firstPress = press();
+  const secondPress = press();
+  // The first press must be over, not only its file written: the undo's closing sweep would take card.html
+  // into the undo, and the claim below would then hold nothing.
+  const first = await act(() => firstPress);
+  expect(file()).toBe("B");
   writeFileSync(join(dir, "card.html"), "Y");
   await act(() =>
     hook().recordEdit({
@@ -328,7 +333,7 @@ it("refuses a second press whose edit is undone once an edit was made after the 
   );
 
   open();
-  const [first, second] = await act(() => presses);
+  const second = await act(() => secondPress);
 
   expect(first).toMatchObject({ ok: true, label: "Undid: Moved Card" });
   expect(second).toMatchObject({ ok: false, reason: "content-mismatch" });
@@ -409,6 +414,30 @@ it("a key one page holds does not join another page's edit under the same key", 
   await act(() => reloaded.undo({ readFile }));
 
   expect(file()).toBe("B");
+});
+
+it("a host's write claimed under claimKey joins Studio's save under the same key: one undo takes back both", async () => {
+  const { dir, history, hook, file, save, readFile } = await studio();
+  const key = "drop:1";
+  writeFileSync(join(dir, "clip.mp4"), "media");
+  await history.claim({ kind: "person", name: "You" }, "Dropped on timeline", ["clip.mp4"], {
+    coalesceKey: hook().claimKey(key),
+    idleMs: Infinity,
+  });
+  save("B");
+  await act(() =>
+    hook().recordEdit({
+      label: "Dropped on timeline",
+      coalesceKey: key,
+      coalesceMs: Infinity,
+      files: { "index.html": { before: "A", after: "B" } },
+    }),
+  );
+
+  await act(() => hook().undo({ readFile }));
+
+  expect(file()).toBe("A");
+  expect(existsSync(join(dir, "clip.mp4"))).toBe(false);
 });
 
 it("an undo before the history view shows a drag's held claim still waits on the files it wrote", async () => {
@@ -537,7 +566,9 @@ it("a claim the server refused is logged, and the write stays undoable as a chan
       files: { "index.html": { before: "A", after: "B" } },
     }),
   );
-  expect(logged).toHaveBeenCalledWith('"Moved Title" was not recorded as your edit: disk full');
+  expect(logged).toHaveBeenCalledWith(
+    '[history] 500: "Moved Title" was not recorded as your edit: disk full',
+  );
   restoreFetch();
   expect(await act(() => hook().undo({ readFile }))).toMatchObject({
     ok: true,
@@ -545,6 +576,46 @@ it("a claim the server refused is logged, and the write stays undoable as a chan
   });
   expect(file()).toBe("A");
 });
+
+it.each([
+  [
+    "the server refused",
+    409,
+    () => answer("/history/claim", 409, { error: "newer edit" }),
+    "newer edit",
+  ],
+  [
+    "could not reach the server",
+    0,
+    () => {
+      const real = globalThis.fetch;
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+        url.endsWith("/history/claim")
+          ? Promise.reject(new TypeError("fetch failed"))
+          : real(url, init),
+      );
+    },
+    "Studio could not reach its server.",
+  ],
+] as const)(
+  "a claim that %s logs under [history] with its status",
+  async (_, status, stub, reason) => {
+    const { hook, save } = await studio();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanup.push(() => logged.mockRestore());
+    stub();
+    save("B");
+    await act(() =>
+      hook().recordEdit({
+        label: "Moved Title",
+        files: { "index.html": { before: "A", after: "B" } },
+      }),
+    );
+    expect(logged).toHaveBeenCalledWith(
+      `[history] ${status}: "Moved Title" was not recorded as your edit: ${reason}`,
+    );
+  },
+);
 
 it("a step whose reply cannot be read says so, instead of throwing", async () => {
   const { hook, readFile } = await studio();
@@ -633,4 +704,108 @@ it("an undo taken before the view caught up with the edit still reports the prev
     ok: true,
     files: { "index.html": { previous: "B", restored: "A" } },
   });
+});
+
+it("stores DOM targets in existing history and retains them through undo and redo", async () => {
+  const { hook, save, readFile, history } = await studio();
+  save("B");
+  const targets = [{ file: "index.html", id: "title", selector: ".title", selectorIndex: 1 }];
+  await act(() =>
+    hook().recordEdit({
+      label: "Title",
+      targets,
+      files: { "index.html": { before: "A", after: "B" } },
+    }),
+  );
+  expect(history.list().at(-1)?.targets).toEqual(targets);
+  await vi.waitFor(() => expect(hook().canUndo).toBe(true));
+  await act(() => hook().undo({ readFile }));
+  expect(history.list().at(-1)?.targets).toEqual(targets);
+  await vi.waitFor(() => expect(hook().canRedo).toBe(true));
+  await act(() => hook().redo({ readFile }));
+  expect(history.list().at(-1)?.targets).toEqual(targets);
+});
+
+it("three quick drags are three entries in the list as soon as each drag's saves are in", async () => {
+  const { hook, save, history } = await studio();
+  const moves = [
+    ["A", "B"],
+    ["B", "C"],
+    ["C", "D"],
+  ] as const;
+  for (const [i, [before, after]] of moves.entries()) {
+    // A drag claims under its own key with no idle limit, as a plain move does, and settles after its save.
+    const drag = beginStudioPendingEdit(() => () => {});
+    save(after);
+    const saved = hook().recordEdit({
+      label: "Move layer",
+      coalesceKey: `move:${i}`,
+      coalesceMs: Number.POSITIVE_INFINITY,
+      files: { "index.html": { before, after } },
+    });
+    drag.settle(saved);
+    await act(() => saved);
+  }
+  await vi.waitFor(() =>
+    expect(history.list().filter((entry) => entry.label === "Move layer")).toHaveLength(3),
+  );
+});
+
+it("the next drag's claim reaches the server after the settled drag's empty claim, however slow that one is", async () => {
+  const { hook, save } = await studio();
+  const forward = globalThis.fetch;
+  const arrived: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const claim = url.endsWith("/claim")
+      ? (JSON.parse(String(init?.body)) as { paths: string[] })
+      : null;
+    if (claim && !claim.paths.length) await held;
+    if (claim) arrived.push(claim.paths.length ? "claim" : "empty");
+    return forward(url, init);
+  });
+  const drag = (i: number, before: string, after: string) => {
+    const pending = beginStudioPendingEdit(() => () => {});
+    save(after);
+    const saved = hook().recordEdit({
+      label: "Move layer",
+      coalesceKey: `move:${i}`,
+      coalesceMs: Number.POSITIVE_INFINITY,
+      files: { "index.html": { before, after } },
+    });
+    pending.settle(saved);
+    return saved;
+  };
+  await act(() => drag(0, "A", "B"));
+  const next = drag(1, "B", "C");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  await act(() => next);
+  expect(arrived.slice(0, 3)).toEqual(["claim", "empty", "claim"]);
+});
+
+it("a gesture that writes twice under one key stays one entry once it settles", async () => {
+  const { hook, save, history } = await studio();
+  const resize = beginStudioPendingEdit(() => () => {});
+  const writes = (async () => {
+    for (const [before, after] of [
+      ["A", "B"],
+      ["B", "C"],
+    ] as const) {
+      save(after);
+      await hook().recordEdit({
+        label: "Resize layer",
+        coalesceKey: "tx:resize",
+        coalesceMs: Number.POSITIVE_INFINITY,
+        files: { "index.html": { before, after } },
+      });
+    }
+  })();
+  resize.settle(writes);
+  await act(() => writes);
+  await vi.waitFor(() =>
+    expect(history.list().filter((entry) => entry.label === "Resize layer")).toHaveLength(1),
+  );
+  expect(history.list().find((entry) => entry.label === "Resize layer")?.files.length).toBe(1);
 });

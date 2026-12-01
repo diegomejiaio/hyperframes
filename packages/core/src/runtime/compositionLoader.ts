@@ -1,6 +1,21 @@
+import { rawCssUrlMatches, replaceMatches } from "@hyperframes/parsers/css-url-scans";
 import {
+  findSceneTemplate,
+  firstHtmlTemplate,
+  isHtmlTemplate,
+  templateContent,
+} from "@hyperframes/parsers/sub-composition-validity";
+import { wallClearTimeout, wallSetTimeout } from "./wallClock";
+import {
+  SVG_REFERENCE_ALIASES_ATTR,
+  dropAuthoredSvgReferenceAliases,
+  readSvgReferenceAliases,
+  refreshSvgSelectorAliases,
+} from "../compiler/svgSelectorAliases";
+import {
+  countPageRoot,
   planCompositionAssembly,
-  EXTRACTED_COMPOSITION_ASSET_SELECTOR,
+  extractedCompositionAssets,
 } from "../compiler/compositionAssembly";
 import {
   scopeCssToComposition,
@@ -9,7 +24,13 @@ import {
 } from "../compiler/compositionScoping";
 import { parseImportMap } from "../compiler/importMaps";
 import { hasSameLink } from "../compiler/scriptRuns";
+import {
+  namespaceCollidingSvgIds,
+  sceneClipRoots,
+  rewriteSvgIdReferencesInCss,
+} from "../compiler/svgIdNamespacing";
 import { waitForFonts } from "./afterFonts";
+import { applyTextBindings } from "./applyVariableBindings";
 import { parseLayoutDimension } from "./compositionDimension";
 import { markFlattenedInnerRoot } from "./flattenedRoot";
 import {
@@ -22,8 +43,9 @@ import {
   readRenderOverrides,
 } from "./getVariables";
 import { isElementNode, isHtmlElement, isLinkElement, isStyleElement } from "./domRealm";
+import { COMPOSITION_SRC_ATTR, dropAuthoredCompositionFiles } from "../compositionSource";
 
-type LoadExternalCompositionsParams = {
+type LoadCompositionsParams = {
   injectedStyles: HTMLStyleElement[];
   injectedScripts: HTMLScriptElement[];
   injectedLinks: HTMLLinkElement[];
@@ -32,6 +54,18 @@ type LoadExternalCompositionsParams = {
     code: string;
     details: Record<string, string | number | boolean | null | string[]>;
   }) => void;
+};
+
+type MountedSvgScope = {
+  host: Element;
+  namespace: string;
+  styles: Array<{ element: HTMLStyleElement; authored: string; applied: string }>;
+  referenceTarget?: "document";
+};
+
+type MountedComposition = MountedSvgScope & {
+  isCurrent: () => boolean;
+  runScripts: () => Promise<void>;
 };
 
 type PendingScript =
@@ -49,7 +83,6 @@ type PendingScript =
 
 const EXTERNAL_SCRIPT_LOAD_TIMEOUT_MS = 8000;
 const BARE_RELATIVE_PATH_RE = /^(?![a-zA-Z][a-zA-Z\d+\-.]*:)(?!\/\/)(?!\/)(?!\.\.?\/).+/;
-const CSS_URL_RE = /\burl\(\s*(["']?)([^)"']+)\1\s*\)/g;
 const PATH_ATTRS = ["src", "href"] as const;
 
 /**
@@ -103,7 +136,7 @@ function rewriteRuntimeAssetPath(value: string, compositionUrl: URL | null): str
 
 function rewriteRuntimeCssAssetUrls(cssText: string, compositionUrl: URL | null): string {
   if (!compositionUrl || !cssText) return cssText;
-  return cssText.replace(CSS_URL_RE, (full, quote: string, rawUrl: string) => {
+  return replaceMatches(cssText, rawCssUrlMatches(cssText), (full, quote, rawUrl) => {
     const rewritten = rewriteRuntimeAssetPath(rawUrl || "", compositionUrl);
     if (rewritten === rawUrl) return full;
     return `url(${quote || ""}${rewritten}${quote || ""})`;
@@ -138,6 +171,15 @@ function rewriteStyleElementUrlsInTree(root: ParentNode, compositionUrl: URL): v
   }
 }
 
+/** The page's base folder is the project root: Studio pins it with `<base>`, render serves the project at `/`. */
+function isInsideProject(url: URL): boolean {
+  try {
+    return url.href.startsWith(new URL(".", document.baseURI).href);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Rewrite relative asset paths in a parsed sub-composition document so
  * that `../`-traversing paths resolve against the sub-composition's URL
@@ -156,9 +198,26 @@ function rewriteSubCompositionAssetPaths(root: ParentNode, compositionUrl: URL |
   rewritePathAttrsInTree(root, compositionUrl);
   rewriteInlineStyleUrlsInTree(root, compositionUrl);
   rewriteStyleElementUrlsInTree(root, compositionUrl);
-  for (const templateEl of Array.from(root.querySelectorAll<HTMLTemplateElement>("template"))) {
-    rewriteSubCompositionAssetPaths(templateEl.content, compositionUrl);
+  for (const templateEl of Array.from(root.querySelectorAll("template"))) {
+    const content = templateContent(templateEl);
+    if (content) rewriteSubCompositionAssetPaths(content, compositionUrl);
   }
+}
+
+function sceneOrFirstTemplateContent(doc: Document): DocumentFragment | null {
+  const templates = Array.from(doc.querySelectorAll("template"));
+  const template = findSceneTemplate(templates) ?? firstHtmlTemplate(templates);
+  return template ? templateContent(template) : null;
+}
+
+export function inlineMountTemplate(root: ParentNode, compositionId: string): Element | null {
+  const template = root.querySelector(`template#${CSS.escape(compositionId)}-template`);
+  return template && isHtmlTemplate(template) ? template : null;
+}
+
+function mountTemplateContent(root: ParentNode, compositionId: string): DocumentFragment | null {
+  const template = inlineMountTemplate(root, compositionId);
+  return template && templateContent(template);
 }
 
 function uniqueCompositionId(baseId: string, index: number): string {
@@ -171,12 +230,12 @@ const waitForExternalScriptLoad = (
   new Promise((resolve) => {
     let settled = false;
     const startedAt = Date.now();
-    let timeoutId: number | null = null;
+    let timeoutId: ReturnType<typeof wallSetTimeout> | null = null;
     const settle = (status: "load" | "error" | "timeout") => {
       if (settled) return;
       settled = true;
       if (timeoutId != null) {
-        window.clearTimeout(timeoutId);
+        wallClearTimeout(timeoutId);
       }
       resolve({
         status,
@@ -185,7 +244,7 @@ const waitForExternalScriptLoad = (
     };
     scriptEl.addEventListener("load", () => settle("load"), { once: true });
     scriptEl.addEventListener("error", () => settle("error"), { once: true });
-    timeoutId = window.setTimeout(() => settle("timeout"), EXTERNAL_SCRIPT_LOAD_TIMEOUT_MS);
+    timeoutId = wallSetTimeout(() => settle("timeout"), EXTERNAL_SCRIPT_LOAD_TIMEOUT_MS);
   });
 
 function resetCompositionHost(host: Element) {
@@ -204,7 +263,7 @@ function resetCompositionHost(host: Element) {
  * inline-template path, and mutating it would leave a remount with no styles.
  */
 function stripExtractedCompositionAssets(node: ParentNode): void {
-  for (const el of Array.from(node.querySelectorAll(EXTRACTED_COMPOSITION_ASSET_SELECTOR))) {
+  for (const el of extractedCompositionAssets(node)) {
     el.remove();
   }
 }
@@ -279,13 +338,14 @@ function countAuthoredCompositionIds(hosts: Element[]): Map<string, number> {
     if (!compId) continue;
     hostCountsByCompositionId.set(compId, (hostCountsByCompositionId.get(compId) || 0) + 1);
   }
+  countPageRoot(hostCountsByCompositionId, hosts);
   return hostCountsByCompositionId;
 }
 
 function hasMatchingInlineTemplate(host: Element): boolean {
   const authoredCompositionId = getHostCompositionIdentity(host).authoredCompositionId;
   if (!authoredCompositionId) return false;
-  return !!document.querySelector(`template#${CSS.escape(authoredCompositionId)}-template`);
+  return !!inlineMountTemplate(document, authoredCompositionId);
 }
 
 function isMountedInlineCompositionHost(host: Element): boolean {
@@ -329,15 +389,28 @@ function cleanupDetachedScopedVariables() {
 
 function assignRuntimeCompositionIds(
   hosts: Element[],
-  hostCountsByCompositionId: Map<string, number> = countAuthoredCompositionIds(hosts),
+  mountedHosts: ReadonlySet<Element>,
 ): Map<Element, HostCompositionIdentity> {
+  const hostCountsByCompositionId = countAuthoredCompositionIds(hosts);
+  const reserved = new Set(
+    hosts.flatMap((host) => {
+      const identity = getHostCompositionIdentity(host);
+      const ids = identity.authoredCompositionId ? [identity.authoredCompositionId] : [];
+      if (
+        (mountedHosts.has(host) || !shouldAssignRuntimeCompositionId(host)) &&
+        identity.runtimeCompositionId
+      )
+        ids.push(identity.runtimeCompositionId);
+      return ids;
+    }),
+  );
   const hostInstanceByCompositionId = new Map<string, number>();
   const hostIdentityByElement = new Map<Element, HostCompositionIdentity>();
 
   for (const host of hosts) {
     const { authoredCompositionId, runtimeCompositionId: previousRuntimeCompositionId } =
       getHostCompositionIdentity(host);
-    const shouldAssign = shouldAssignRuntimeCompositionId(host);
+    const shouldAssign = !mountedHosts.has(host) && shouldAssignRuntimeCompositionId(host);
     if (!authoredCompositionId) {
       hostIdentityByElement.set(host, {
         authoredCompositionId: null,
@@ -349,16 +422,18 @@ function assignRuntimeCompositionIds(
     const duplicateInstance = (hostCountsByCompositionId.get(authoredCompositionId) || 0) > 1;
     let runtimeCompositionId = previousRuntimeCompositionId || authoredCompositionId;
     if (shouldAssign) {
-      const instanceIndex = duplicateInstance
+      let instanceIndex = duplicateInstance
         ? (hostInstanceByCompositionId.get(authoredCompositionId) || 0) + 1
         : 0;
       if (duplicateInstance) {
+        while (reserved.has(uniqueCompositionId(authoredCompositionId, instanceIndex)))
+          instanceIndex += 1;
         hostInstanceByCompositionId.set(authoredCompositionId, instanceIndex);
       }
-
       runtimeCompositionId = duplicateInstance
         ? uniqueCompositionId(authoredCompositionId, instanceIndex)
         : authoredCompositionId;
+      reserved.add(runtimeCompositionId);
 
       if (duplicateInstance) {
         host.setAttribute("data-hf-original-composition-id", authoredCompositionId);
@@ -366,13 +441,6 @@ function assignRuntimeCompositionIds(
         host.removeAttribute("data-hf-original-composition-id");
       }
       host.setAttribute("data-composition-id", runtimeCompositionId);
-      if (
-        previousRuntimeCompositionId &&
-        previousRuntimeCompositionId !== runtimeCompositionId &&
-        window.__hfVariablesByComp
-      ) {
-        delete window.__hfVariablesByComp[previousRuntimeCompositionId];
-      }
     }
 
     hostIdentityByElement.set(host, {
@@ -381,6 +449,7 @@ function assignRuntimeCompositionIds(
     });
   }
 
+  cleanupDetachedScopedVariables();
   return hostIdentityByElement;
 }
 
@@ -391,7 +460,6 @@ async function mountCompositionContent(params: {
   hostCompositionSrc: string;
   sourceNode: ParentNode;
   hasTemplate: boolean;
-  fallbackBodyInnerHtml: string;
   compositionUrl: URL | null;
   injectedStyles: HTMLStyleElement[];
   injectedScripts: HTMLScriptElement[];
@@ -408,7 +476,7 @@ async function mountCompositionContent(params: {
    * `<html data-composition-variables="...">` attribute. Layered under the
    * host element's `data-variable-values` to produce the per-instance
    * variables visible inside the sub-comp's scoped `getVariables()`.
-   * Populated only by `loadExternalCompositions`; inline templates have no
+   * Populated only by `loadCompositions`; inline templates have no
    * separate document root so no declared defaults are passed.
    */
   declaredVariableDefaults?: Record<string, unknown>;
@@ -422,7 +490,7 @@ async function mountCompositionContent(params: {
     code: string;
     details: Record<string, string | number | boolean | null | string[]>;
   }) => void;
-}): Promise<void> {
+}): Promise<MountedComposition> {
   // Which node is the composition root, which id its CSS scopes to, which id
   // its scripts scope to, where its assets come from and in what order: the
   // shared assembly module answers all of it, so this path and the compiler's
@@ -447,7 +515,9 @@ async function mountCompositionContent(params: {
   // `querySelector('[data-composition-id="..."]')`.
   const scriptScopeCompositionId = plan.scriptCompositionId;
   // No fallback to the authored id: an anonymous host has no runtime id, and
-  // the compiler emits no runtime scope selector and no variable table for one.
+  // the compiler emits no runtime scope selector for one. (Its declared
+  // defaults are keyed by the authored id its restored wrapper carries — see
+  // inlineSubCompositions — which is also the scope variableScope.ts resolves.)
   const runtimeScopeCompositionId = params.runtimeCompositionId || null;
   const authoredRootId = plan.authoredRootId;
   const runtimeScopeSelector = runtimeScopeCompositionId
@@ -467,6 +537,7 @@ async function mountCompositionContent(params: {
     params.injectedLinks.push(clonedLink);
   }
 
+  const styles: MountedComposition["styles"] = [];
   const injectScopedStyles = (styleEls: Iterable<Element>): void => {
     for (const style of styleEls) {
       const clonedStyle = style.cloneNode(true);
@@ -486,6 +557,8 @@ async function mountCompositionContent(params: {
       }
       document.head.appendChild(clonedStyle);
       params.injectedStyles.push(clonedStyle);
+      const authored = clonedStyle.textContent || "";
+      styles.push({ element: clonedStyle, authored, applied: authored });
     }
   };
   // Already in injection order: <head> styles from a non-template composition
@@ -543,9 +616,14 @@ async function mountCompositionContent(params: {
     stripExtractedCompositionAssets(mountedContent);
     params.host.appendChild(mountedContent);
   } else {
-    params.host.innerHTML = params.fallbackBodyInnerHtml;
-    stripExtractedCompositionAssets(params.host);
+    const mountedContent = document.createDocumentFragment();
+    for (const node of Array.from(contentNode.childNodes))
+      mountedContent.appendChild(document.importNode(node, true));
+    stripExtractedCompositionAssets(mountedContent);
+    params.host.appendChild(mountedContent);
   }
+  for (const el of plan.inertScriptsOutsideRoot)
+    params.host.appendChild(document.importNode(el, true));
 
   // Stash the per-instance variables BEFORE running scripts. The scoped
   // `getVariables()` injected by `compositionScoping.ts` reads from
@@ -555,97 +633,110 @@ async function mountCompositionContent(params: {
     stashInstanceVariables(params, contentNode, runtimeScopeCompositionId);
   }
 
-  if (scriptPayloads.length > 0) await waitForFonts();
-  for (const scriptPayload of scriptPayloads) {
-    const injectedScript = document.createElement("script");
-    if (scriptPayload.type) {
-      injectedScript.type = scriptPayload.type;
-    }
-    // Preserve deterministic script execution order across injected composition scripts.
-    injectedScript.async = false;
-    if (scriptPayload.kind === "external") {
-      injectedScript.src = scriptPayload.src;
-    } else if (scriptPayload.type.toLowerCase() === "importmap") {
-      const map = parseImportMap(scriptPayload.content, (url) =>
-        resolveScriptSourceUrl(url, params.compositionUrl),
-      );
-      injectedScript.textContent = map ? JSON.stringify(map) : scriptPayload.content;
-    } else if (scriptPayload.type.toLowerCase() === "module") {
-      const prelude = scriptPayload.scopeCompositionId
-        ? scopedModulePrelude(
+  const mountedNodes = Array.from(params.host.childNodes);
+  const isCurrent = () =>
+    params.host.isConnected &&
+    (mountedNodes.length > 0 || params.host.childNodes.length === 0) &&
+    mountedNodes.every((node) => node.parentNode === params.host);
+  return {
+    host: params.host,
+    namespace: runtimeScopeCompositionId || authoredScopeCompositionId || "",
+    styles,
+    isCurrent,
+    runScripts: async () => {
+      if (scriptPayloads.length > 0) await waitForFonts();
+      if (!isCurrent()) return;
+      applyTextBindings(document, params.host);
+      for (const scriptPayload of scriptPayloads) {
+        const injectedScript = document.createElement("script");
+        if (scriptPayload.type) {
+          injectedScript.type = scriptPayload.type;
+        }
+        // Preserve deterministic script execution order across injected composition scripts.
+        injectedScript.async = false;
+        if (scriptPayload.kind === "external") {
+          injectedScript.src = scriptPayload.src;
+        } else if (scriptPayload.type.toLowerCase() === "importmap") {
+          const map = parseImportMap(scriptPayload.content, (url) =>
+            resolveScriptSourceUrl(url, params.compositionUrl),
+          );
+          injectedScript.textContent = map ? JSON.stringify(map) : scriptPayload.content;
+        } else if (scriptPayload.type.toLowerCase() === "module") {
+          const prelude = scriptPayload.scopeCompositionId
+            ? scopedModulePrelude(
+                runtimeScopeCompositionId || scriptPayload.scopeCompositionId,
+                params.compositionUrl?.href,
+              )
+            : "";
+          injectedScript.textContent = prelude + scriptPayload.content;
+        } else if (scriptPayload.scopeCompositionId) {
+          injectedScript.textContent = wrapScopedCompositionScript(
+            scriptPayload.content,
+            scriptPayload.scopeCompositionId,
+            "[HyperFrames] composition script error:",
+            runtimeScopeSelector,
             runtimeScopeCompositionId || scriptPayload.scopeCompositionId,
+            authoredRootId,
             params.compositionUrl?.href,
-          )
-        : "";
-      injectedScript.textContent = prelude + scriptPayload.content;
-    } else if (scriptPayload.scopeCompositionId) {
-      injectedScript.textContent = wrapScopedCompositionScript(
-        scriptPayload.content,
-        scriptPayload.scopeCompositionId,
-        "[HyperFrames] composition script error:",
-        runtimeScopeSelector,
-        runtimeScopeCompositionId || scriptPayload.scopeCompositionId,
-        authoredRootId,
-        params.compositionUrl?.href,
-      );
-    } else {
-      injectedScript.textContent = `(function(){${scriptPayload.content}})();`;
-    }
-    document.body.appendChild(injectedScript);
-    params.injectedScripts.push(injectedScript);
-    if (scriptPayload.kind === "external") {
-      const loadResult = await waitForExternalScriptLoad(injectedScript);
-      if (loadResult.status !== "load") {
-        params.onDiagnostic?.({
-          code: "external_composition_script_load_issue",
-          details: {
-            hostCompositionId: params.authoredCompositionId,
-            runtimeCompositionId: params.runtimeCompositionId,
-            hostCompositionSrc: params.hostCompositionSrc,
-            resolvedScriptSrc: scriptPayload.src,
-            loadStatus: loadResult.status,
-            elapsedMs: loadResult.elapsedMs,
-          },
-        });
+          );
+        } else {
+          injectedScript.textContent = `(function(){${scriptPayload.content}})();`;
+        }
+        document.body.appendChild(injectedScript);
+        params.injectedScripts.push(injectedScript);
+        if (scriptPayload.kind === "external") {
+          const loadResult = await waitForExternalScriptLoad(injectedScript);
+          if (loadResult.status !== "load") {
+            params.onDiagnostic?.({
+              code: "external_composition_script_load_issue",
+              details: {
+                hostCompositionId: params.authoredCompositionId,
+                runtimeCompositionId: params.runtimeCompositionId,
+                hostCompositionSrc: params.hostCompositionSrc,
+                resolvedScriptSrc: scriptPayload.src,
+                loadStatus: loadResult.status,
+                elapsedMs: loadResult.elapsedMs,
+              },
+            });
+          }
+        }
       }
-    }
-  }
+    },
+  };
 }
 
-export async function loadInlineTemplateCompositions(
-  params: LoadExternalCompositionsParams,
-): Promise<void> {
+async function mountInlineTemplateCompositions(
+  params: LoadCompositionsParams,
+  mountedHosts: ReadonlySet<Element>,
+): Promise<MountedComposition[]> {
   const trackedHosts = getTrackedCompositionHosts();
   cleanupDetachedScopedVariables();
-  if (trackedHosts.length === 0) return;
-  const hostIdentityByElement = assignRuntimeCompositionIds(trackedHosts);
+  if (trackedHosts.length === 0) return [];
+  const hostIdentityByElement = assignRuntimeCompositionIds(trackedHosts, mountedHosts);
   const hosts = trackedHosts.filter((host) => {
+    if (mountedHosts.has(host)) return false;
     if (host.hasAttribute("data-composition-src")) return false;
     if (host.children.length > 0) return false;
     const compId = hostIdentityByElement.get(host)?.authoredCompositionId;
     if (!compId) return false;
-    return !!document.querySelector(`template#${CSS.escape(compId)}-template`);
+    return !!mountTemplateContent(document, compId);
   });
 
-  if (hosts.length === 0) return;
-
+  const mounted: MountedComposition[] = [];
   for (const host of hosts) {
     const hostIdentity = hostIdentityByElement.get(host);
     const compId = hostIdentity?.authoredCompositionId;
     if (!compId) continue;
-    const template = document.querySelector<HTMLTemplateElement>(
-      `template#${CSS.escape(compId)}-template`,
-    )!;
+    const sourceNode = mountTemplateContent(document, compId)!;
 
     resetCompositionHost(host);
-    await mountCompositionContent({
+    const composition = await mountCompositionContent({
       host,
       authoredCompositionId: compId,
       runtimeCompositionId: hostIdentity?.runtimeCompositionId || compId,
       hostCompositionSrc: `template#${compId}-template`,
-      sourceNode: template.content,
+      sourceNode,
       hasTemplate: true,
-      fallbackBodyInnerHtml: "",
       compositionUrl: null,
       injectedStyles: params.injectedStyles,
       injectedScripts: params.injectedScripts,
@@ -653,23 +744,24 @@ export async function loadInlineTemplateCompositions(
       parseDimensionPx: params.parseDimensionPx,
       onDiagnostic: params.onDiagnostic,
     });
+    mounted.push(composition);
   }
+  return mounted;
 }
 
-export async function loadExternalCompositions(
-  params: LoadExternalCompositionsParams,
-): Promise<void> {
+async function mountExternalCompositions(
+  params: LoadCompositionsParams,
+): Promise<MountedComposition[]> {
   const trackedHosts = getTrackedCompositionHosts();
   cleanupDetachedScopedVariables();
-  if (trackedHosts.length === 0) return;
-  const hostIdentityByElement = assignRuntimeCompositionIds(trackedHosts);
-  const hosts = trackedHosts.filter((host) => host.hasAttribute("data-composition-src"));
-  if (hosts.length === 0) return;
+  if (trackedHosts.length === 0) return [];
+  const hostIdentityByElement = assignRuntimeCompositionIds(trackedHosts, new Set());
+  const hosts = trackedHosts.filter((host) => host.hasAttribute(COMPOSITION_SRC_ATTR));
 
-  await Promise.all(
-    hosts.map(async (host) => {
-      const src = host.getAttribute("data-composition-src");
-      if (!src) return;
+  const mounted = await Promise.all(
+    hosts.map(async (host): Promise<MountedComposition | null> => {
+      const src = host.getAttribute(COMPOSITION_SRC_ATTR);
+      if (!src) return null;
       const hostIdentity = hostIdentityByElement.get(host);
       const authoredCompositionId = hostIdentity?.authoredCompositionId || null;
       const runtimeCompositionId =
@@ -681,22 +773,47 @@ export async function loadExternalCompositions(
         compositionUrl = null;
       }
       resetCompositionHost(host);
+      const failed = (error: unknown) => {
+        params.onDiagnostic?.({
+          code: "external_composition_load_failed",
+          details: {
+            hostCompositionId: authoredCompositionId,
+            runtimeCompositionId,
+            hostCompositionSrc: src,
+            errorMessage: error instanceof Error ? error.message : "unknown_error",
+          },
+        });
+        // Keep host empty on load failures to avoid rendering escaped fallback HTML.
+        resetCompositionHost(host);
+      };
+      const mount = async (mountParams: Parameters<typeof mountCompositionContent>[0]) => {
+        const composition = await mountCompositionContent(mountParams);
+        const runScripts = composition.runScripts;
+        composition.runScripts = async () => {
+          try {
+            await runScripts();
+          } catch (error) {
+            failed(error);
+          }
+        };
+        return composition;
+      };
       try {
-        const localTemplate =
+        if (!compositionUrl || !isInsideProject(compositionUrl)) {
+          throw new Error("data-composition-src must name a file inside the project");
+        }
+        const localContent =
           authoredCompositionId != null
-            ? document.querySelector<HTMLTemplateElement>(
-                `template#${CSS.escape(authoredCompositionId)}-template`,
-              )
+            ? mountTemplateContent(document, authoredCompositionId)
             : null;
-        if (localTemplate) {
-          await mountCompositionContent({
+        if (localContent) {
+          return await mount({
             host,
             authoredCompositionId,
             runtimeCompositionId,
             hostCompositionSrc: src,
-            sourceNode: localTemplate.content,
+            sourceNode: localContent,
             hasTemplate: true,
-            fallbackBodyInnerHtml: "",
             compositionUrl,
             injectedStyles: params.injectedStyles,
             injectedScripts: params.injectedScripts,
@@ -704,40 +821,33 @@ export async function loadExternalCompositions(
             parseDimensionPx: params.parseDimensionPx,
             onDiagnostic: params.onDiagnostic,
           });
-          return;
+        }
+        if (!/\.html?$/i.test(compositionUrl.pathname)) {
+          throw new Error("data-composition-src must name an .html file");
         }
         const response = await fetch(src);
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
         const html = await response.text();
+        host.setAttribute("data-composition-file", src);
         const parser = new DOMParser();
         const doc = parser.parseFromString(html, "text/html");
-        // Rewrite project-root-traversing (`../`) asset paths against the
-        // sub-composition's URL before extracting any nodes. Without this,
-        // `<video src="../../assets/x.mp4">` authored from
-        // `compositions/frames/scene.html` resolves against the main
-        // document's base (the project preview root) and climbs above it
-        // to 404 — the Studio-preview-vs-render divergence reported by
-        // OSS users. The server-side bundler already does this for the
-        // baked render via `inlineSubCompositions`; this is the runtime
-        // mirror so live preview matches.
+        dropAuthoredSvgReferenceAliases(doc);
+        dropAuthoredCompositionFiles(doc);
+        // Resolve parent-relative assets against the fetched composition before mounting.
         rewriteSubCompositionAssetPaths(doc, compositionUrl);
-        const template =
-          (authoredCompositionId
-            ? doc.querySelector<HTMLTemplateElement>(
-                `template#${CSS.escape(authoredCompositionId)}-template`,
-              )
-            : null) ?? doc.querySelector<HTMLTemplateElement>("template");
-        const sourceNode = template ? template.content : doc.body;
-        await mountCompositionContent({
+        const content =
+          (authoredCompositionId ? mountTemplateContent(doc, authoredCompositionId) : null) ??
+          sceneOrFirstTemplateContent(doc);
+        const sourceNode = content ?? doc.body;
+        return await mount({
           host,
           authoredCompositionId,
           runtimeCompositionId,
           hostCompositionSrc: src,
           sourceNode,
-          hasTemplate: Boolean(template),
-          fallbackBodyInnerHtml: doc.body.innerHTML,
+          hasTemplate: Boolean(content),
           compositionUrl,
           injectedStyles: params.injectedStyles,
           injectedScripts: params.injectedScripts,
@@ -757,20 +867,112 @@ export async function loadExternalCompositions(
           onDiagnostic: params.onDiagnostic,
         });
       } catch (error) {
-        params.onDiagnostic?.({
-          code: "external_composition_load_failed",
-          details: {
-            hostCompositionId: authoredCompositionId,
-            runtimeCompositionId,
-            hostCompositionSrc: src,
-            errorMessage: error instanceof Error ? error.message : "unknown_error",
-          },
-        });
-        // Keep host empty on load failures to avoid rendering escaped fallback HTML.
-        resetCompositionHost(host);
+        failed(error);
+        return null;
       }
     }),
   );
+  return mounted.filter((composition): composition is MountedComposition => composition !== null);
+}
+
+/** Finalize authored DOM before scripts observe ids, then retain script-created inline discovery. */
+export async function loadCompositions(params: LoadCompositionsParams): Promise<void> {
+  const finalizedIds = new Set<Element>();
+  const rootScope: MountedSvgScope = {
+    host: document.documentElement,
+    namespace: "",
+    referenceTarget: "document",
+    styles: [...document.querySelectorAll("style")].map((element) => ({
+      element,
+      authored: element.textContent ?? "",
+      applied: element.textContent ?? "",
+    })),
+  };
+  const external = await mountExternalCompositions(params);
+  const inline = await mountInlineTemplateCompositions(
+    params,
+    new Set(external.map(({ host }) => host)),
+  );
+  const initial = [...external, ...inline];
+  namespaceMountedSvgIds([...initial, rootScope], finalizedIds);
+  await Promise.all(external.map((composition) => composition.runScripts()));
+
+  const activeInline = inline.filter((composition) => {
+    if (composition.isCurrent()) return true;
+    for (const style of composition.styles) style.element.remove();
+    if (window.__hfVariablesByComp) delete window.__hfVariablesByComp[composition.namespace];
+    return false;
+  });
+  const live = [...external.filter((composition) => composition.host.isConnected), ...activeInline];
+  const discovered = await mountInlineTemplateCompositions(
+    params,
+    new Set(live.map(({ host }) => host)),
+  );
+  if (discovered.length) {
+    namespaceMountedSvgIds([...live, ...discovered, rootScope], finalizedIds);
+  }
+  const byHost = new Map(
+    [...activeInline, ...discovered].map((composition) => [composition.host, composition]),
+  );
+  for (const host of getTrackedCompositionHosts()) {
+    const composition = byHost.get(host);
+    if (composition) await composition.runScripts();
+  }
+  // Newly referenced IDs retain the initial-script repair; earlier eligible IDs stay final.
+  const finalScopes = [...live, ...discovered].filter(
+    (composition) => composition.host.isConnected,
+  );
+  namespaceMountedSvgIds([...finalScopes, rootScope], finalizedIds);
+}
+
+/** Reuse one finalization set across authored mounting and initial-script discovery. */
+function namespaceMountedSvgIds(
+  composed: readonly MountedSvgScope[],
+  finalizedIds: Set<Element>,
+): void {
+  const hosts = composed
+    .filter((scope) => scope.referenceTarget !== "document")
+    .map(({ host }) => host);
+  const mounted: MountedSvgScope[] = [
+    ...composed,
+    ...sceneClipRoots(document, hosts).map((host, index) => ({
+      host,
+      namespace: `clip-${index}`,
+      styles: [],
+    })),
+  ];
+  for (const { styles } of mounted) {
+    for (const style of styles) {
+      const current = style.element.textContent ?? "";
+      if (current !== style.applied) {
+        style.authored = current;
+        style.applied = current;
+      }
+    }
+  }
+  const idMaps = namespaceCollidingSvgIds(
+    document,
+    mounted.map(({ host, namespace, styles, referenceTarget }) => ({
+      root: host,
+      namespace,
+      referenceTarget,
+      exclude: mounted
+        .filter((nested) => nested.host !== host && host.contains(nested.host))
+        .map((nested) => nested.host),
+      cssTexts: styles.map((style) => style.authored),
+    })),
+    finalizedIds,
+  );
+  idMaps.forEach((idMap, index) => {
+    const references = readSvgReferenceAliases(mounted[index]!.host, SVG_REFERENCE_ALIASES_ATTR);
+    if (idMap.size === 0 && references.length === 0) return;
+    for (const style of mounted[index]!.styles) {
+      const rewritten = rewriteSvgIdReferencesInCss(style.authored, idMap, references);
+      if (rewritten !== style.applied) style.element.textContent = rewritten;
+      style.applied = rewritten;
+    }
+  });
+  refreshSvgSelectorAliases();
 }
 
 /**

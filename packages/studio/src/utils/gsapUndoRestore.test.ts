@@ -1,14 +1,31 @@
 // @vitest-environment happy-dom
 
 import { describe, it, expect, vi } from "vitest";
+import { ensureHfIds } from "@hyperframes/parsers/hf-ids";
+
+const stamping = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("@hyperframes/parsers/hf-ids", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@hyperframes/parsers/hf-ids")>();
+  return {
+    ...real,
+    ensureHfIds: (html: string) => {
+      stamping.calls += 1;
+      return real.ensureHfIds(html);
+    },
+  };
+});
 import {
   applyUndoRestoreToPreview,
   diffSoftReloadableRestore,
   showRestoreInPlace,
 } from "./gsapUndoRestore";
+import { recordLiveSet } from "@hyperframes/core/runtime/soft-reload";
 import { applyPatch } from "./sourcePatcher";
 import { beginStudioManualEditGesture } from "../components/editor/manualEdits";
+import { studioManualEditSavesIn } from "../components/editor/manualEditGesture";
 import { writePlainMove, writeTranslatePx } from "../components/editor/plainTranslate";
+import { onPreviewRestoredInPlace } from "../player/sceneSwap";
+import { beginStudioShownRestore, trackStudioPendingEdit } from "./studioPendingEdits";
 
 // ── Bug 2: undo/redo restore soft-apply ──────────────────────────────────────
 
@@ -91,7 +108,10 @@ function buildLiveIframe(bodyHtml: string) {
     __hfStudioManualEditsApply: vi.fn(),
   };
   return {
-    iframe: { contentWindow, contentDocument: doc } as unknown as HTMLIFrameElement,
+    iframe: Object.assign(new EventTarget(), {
+      contentWindow,
+      contentDocument: doc,
+    }) as unknown as HTMLIFrameElement,
     contentWindow,
     doc,
   };
@@ -99,6 +119,80 @@ function buildLiveIframe(bodyHtml: string) {
 
 describe("applyUndoRestoreToPreview", () => {
   const ROOT = "index.html";
+
+  it("takes GSAP's composed transform off the preview it is about to reload", () => {
+    // Undoing "enable keyframes" removes the script: no in-place patch expresses that, so the
+    // preview reloads — and until it lands it shows where the timeline last put the box, though
+    // the file it is going back to places it with CSS and no inline transform at all.
+    const tween = `window.__timelines["root"]=gsap.timeline().to("#a",{x:139.893,y:-195.508});`;
+    const film = (box: string, script: string) =>
+      `<div data-composition-id="root"><div id="a"${box}>a</div></div>${script}`;
+    const composed = ` style="transform: translate(139.893px, -195.508px)"`;
+    const { iframe, doc } = buildLiveIframe(film(composed, `<script>${tween}</script>`));
+    recordLiveSet(doc.getElementById("a")!, { x: 139.893, y: -195.508 });
+    const files = {
+      [ROOT]: {
+        previous: wrap(film("", `<script>${tween}</script>`)),
+        restored: wrap(film("", "")),
+      },
+    };
+
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("full");
+
+    expect(doc.getElementById("a")!.style.transform).toBe("");
+  });
+
+  it("leaves a still-animated element alone when the restore only removes another", () => {
+    // Nothing about the animation changed: #a is where the live timeline put it, and the reload
+    // re-renders it. Clearing it here would flash the box back to its authored place first.
+    const script = `window.__timelines["root"]=gsap.timeline().to("#a",{x:100});`;
+    const film = (body: string) =>
+      `<div data-composition-id="root">${body}</div><script>${script}</script>`;
+    const { iframe, doc } = buildLiveIframe(
+      film(`<div id="a" style="transform: translate(100px, 0px)">a</div><div id="b">b</div>`),
+    );
+    recordLiveSet(doc.getElementById("a")!, { x: 100 });
+    const files = {
+      [ROOT]: {
+        previous: wrap(film(`<div id="a">a</div><div id="b">b</div>`)),
+        restored: wrap(film(`<div id="a">a</div>`)),
+      },
+    };
+
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("full");
+
+    expect(doc.getElementById("a")!.style.transform).toBe("translate(100px, 0px)");
+  });
+
+  it("never stamps an undo whose sides are both already stamped", () => {
+    const film = (color: string) =>
+      `<div id="root" data-composition-id="root"><div id="target" style="background-color: ${color}">T</div><p>caption</p></div>`;
+    const blue = ensureHfIds(film("blue"));
+    const red = blue.replace("background-color: blue", "background-color: red");
+    const { iframe } = buildLiveIframe(red);
+    stamping.calls = 0;
+
+    const files = { [ROOT]: { previous: wrap(red), restored: wrap(blue) } };
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("soft");
+    expect(stamping.calls).toBe(0);
+  });
+
+  it("repaints in place an undo back to the film before Studio first stamped it", () => {
+    const film = (color: string) =>
+      `<div id="root" data-composition-id="root"><div id="target" style="background-color: ${color}">T</div><p>caption</p></div>`;
+    // The preview stamped the film as it loaded; the first edit wrote those stamps with its red.
+    const edited = ensureHfIds(film("blue")).replace(
+      "background-color: blue",
+      "background-color: red",
+    );
+    const { iframe, doc } = buildLiveIframe(edited);
+    const reloadPreview = vi.fn();
+    const files = { [ROOT]: { previous: wrap(edited), restored: wrap(film("blue")) } };
+
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, reloadPreview)).toBe("soft");
+    expect(reloadPreview).not.toHaveBeenCalled();
+    expect((doc.getElementById("target") as HTMLElement).style.backgroundColor).toBe("blue");
+  });
 
   it("soft-applies an attribute/style-only restore: syncs the live element, no full reload", () => {
     const { iframe, contentWindow, doc } = buildLiveIframe(
@@ -171,10 +265,16 @@ describe("applyUndoRestoreToPreview", () => {
   describe("an undo that re-runs a changed script matches a fresh load of the restored file", () => {
     const script = (extra: string) => `window.__timelines["root"]=gsap.timeline();${extra}`;
     const root = (body: string) => `<div data-composition-id="root">${body}</div>`;
-    const undoScriptEdit = (live: string, authored: string, edit: string) => {
+    const undoScriptEdit = (
+      live: string,
+      authored: string,
+      edit: string,
+      patchedLive?: (doc: Document) => void,
+    ) => {
       const { iframe, contentWindow, doc } = buildLiveIframe(
-        `${root(live)}<script>${script(edit)}</script>`,
+        `${root(live)}<script>${script(patchedLive ? "" : edit)}</script>`,
       );
+      patchedLive?.(doc);
       const clearProps = (targets: HTMLElement[]) =>
         targets.forEach((t) => t.removeAttribute("style"));
       Object.assign(contentWindow.gsap, { set: clearProps });
@@ -197,6 +297,18 @@ describe("applyUndoRestoreToPreview", () => {
       );
       expect(doc.getElementById("a")!.hasAttribute("data-hf-studio-box-size")).toBe(false);
       expect(doc.getElementById("a")!.getAttribute("style")).toBe("width: 300px");
+    });
+
+    it("drops the width a W edit set live, though the preview never ran its gsap.set", () => {
+      // The Design panel applies W to the live element and writes the set only to the file.
+      const doc = undoScriptEdit(
+        `<div id="a" style="left: 10px; width: 300px">t</div>`,
+        `<div id="a" style="left: 10px">t</div>`,
+        `gsap.set("#a",{width:300});`,
+        (live) => recordLiveSet(live.getElementById("a")!, { width: 300 }),
+      );
+      const { style } = doc.getElementById("a")!;
+      expect([style.width, style.left]).toEqual(["", "10px"]);
     });
 
     it("keeps the authored inline rotation of an element GSAP moved", () => {
@@ -236,6 +348,16 @@ describe("applyUndoRestoreToPreview", () => {
     expect(reloadPreview).toHaveBeenCalledTimes(1);
     // Target a resolved first, but the preflight found missing b before syncing either.
     expect(doc.getElementById("a")!.getAttribute("style")).toBe("z-index: 8");
+  });
+
+  it("counts a script-only restore applied in place, so a reload requested before it loads again", () => {
+    const script = (x: number) => `window.__timelines["root"]=gsap.timeline().to("#a",{x:${x}});`;
+    const page = (x: number) => `<div id="a">t</div><script>${script(x)}</script>`;
+    const { iframe, doc } = buildLiveIframe(page(2));
+    const before = studioManualEditSavesIn(doc);
+    const files = { [ROOT]: { previous: wrap(page(2)), restored: wrap(page(1)) } };
+    applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn());
+    expect(studioManualEditSavesIn(doc)).toBeGreaterThan(before);
   });
 
   it("does NOT re-run an UNCHANGED GSAP script for an attribute-only restore", () => {
@@ -448,6 +570,101 @@ describe("applyUndoRestoreToPreview", () => {
   });
 });
 
+describe("an undo or redo shown in place is announced once", () => {
+  const ROOT = "index.html";
+  const announced = (iframe: HTMLIFrameElement) => {
+    let count = 0;
+    onPreviewRestoredInPlace(iframe, () => count++);
+    return () => count;
+  };
+  const moved = `<div id="a" style="left: 10px">t</div>`;
+  const back = `<div id="a" style="left: 0px">t</div>`;
+
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("when it syncs attributes", async () => {
+    const { iframe } = buildLiveIframe(moved);
+    const count = announced(iframe);
+    const files = { [ROOT]: { previous: wrap(moved), restored: wrap(back) } };
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("soft");
+    await settled();
+    expect(count()).toBe(1);
+  });
+
+  // fails without the fix: the panels re-read the preview inside the undo key, ahead of the undo's write.
+  it("after the write it was shown ahead of lands", async () => {
+    const { iframe } = buildLiveIframe(moved);
+    const count = announced(iframe);
+    showRestoreInPlace(
+      iframe,
+      ROOT,
+      { [ROOT]: { previous: wrap(moved), restored: wrap(back) } },
+      3,
+    );
+    const landed = beginStudioShownRestore();
+    await settled();
+    expect(count()).toBe(0);
+    landed();
+    await settled();
+    expect(count()).toBe(1);
+  });
+
+  it("after a write that failed, since the preview did change", async () => {
+    const { iframe } = buildLiveIframe(moved);
+    const count = announced(iframe);
+    let fail: (error: Error) => void = () => {};
+    const write = new Promise((_resolve, reject) => (fail = reject));
+    write.catch(() => {});
+    trackStudioPendingEdit(write);
+    const files = { [ROOT]: { previous: wrap(moved), restored: wrap(back) } };
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("soft");
+    await settled();
+    expect(count()).toBe(0);
+    fail(new Error("refused"));
+    await settled();
+    expect(count()).toBe(1);
+  });
+
+  it("within a microtask when no write is pending, as a sealed undo is after its write", async () => {
+    const { iframe } = buildLiveIframe(moved);
+    const count = announced(iframe);
+    const files = { [ROOT]: { previous: wrap(moved), restored: wrap(back) } };
+    applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn());
+    expect(count()).toBe(0);
+    await Promise.resolve();
+    expect(count()).toBe(1);
+  });
+
+  it("when it was shown before the server confirmed it", async () => {
+    const { iframe } = buildLiveIframe(moved);
+    const count = announced(iframe);
+    showRestoreInPlace(
+      iframe,
+      ROOT,
+      { [ROOT]: { previous: wrap(moved), restored: wrap(back) } },
+      3,
+    );
+    const confirmed = { [ROOT]: { previous: wrap(back), restored: wrap(back) } };
+    expect(applyUndoRestoreToPreview(iframe, ROOT, confirmed, 3, vi.fn())).toBe("soft");
+    await settled();
+    expect(count()).toBe(1);
+  });
+
+  it("when it re-runs a changed script", async () => {
+    const script = (extra: string) =>
+      `<script>window.__timelines["root"]=gsap.timeline();${extra}</script>`;
+    const film = (extra: string) => `<div data-composition-id="root">${back}</div>${script(extra)}`;
+    const { iframe } = buildLiveIframe(film(`tl.set("#a",{x:5},0);`));
+    const count = announced(iframe);
+    const files = {
+      [ROOT]: { previous: wrap(film(`tl.set("#a",{x:5},0);`)), restored: wrap(film("")) },
+    };
+    expect(applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn())).toBe("soft");
+    await settled();
+    expect(count()).toBe(1);
+  });
+});
+
 describe("an undo that lands while the layer is being dragged", () => {
   const ROOT = "index.html";
   const undone = `<div id="a" style="width: 120px; translate: 90px 60px" data-start="2" data-hf-studio-original-inline-translate="">t</div>`;
@@ -518,6 +735,17 @@ describe("an undo that lands while the layer is being dragged", () => {
 
     expect(el.style.getPropertyValue("translate")).toBe("70px 110px");
     expect(el.style.getPropertyValue("width")).toBe("100px");
+  });
+
+  it("counts an undo shown or applied in place, so a reload requested before it loads again", () => {
+    const { iframe, doc } = buildLiveIframe(undone);
+    const before = studioManualEditSavesIn(doc);
+
+    showRestoreInPlace(iframe, ROOT, files, 3);
+    expect(studioManualEditSavesIn(doc)).toBeGreaterThan(before);
+    const shown = studioManualEditSavesIn(doc);
+    applyUndoRestoreToPreview(iframe, ROOT, files, 3, vi.fn());
+    expect(studioManualEditSavesIn(doc)).toBeGreaterThan(shown);
   });
 
   it("keeps a drag that started after the undo was shown when the undo is put back", () => {

@@ -33,11 +33,17 @@ export {
   type BundledHostCompositionIdentity,
   bundleToSingleHtml,
   type BundleOptions,
+  type BundlePrivateFiles,
+  type BundleScriptProvenance,
   prepareFlattenedInnerRoot,
   FLATTENED_INNER_ROOT_STRIP_ATTRS,
   emitRootCompositionVariableStyles,
+  MAX_COMPOSITION_VARIABLE_STYLE_BYTES,
+  parsesAsScript,
 } from "./htmlBundler";
 export { readDeclaredDefaults, parseHostVariableValues } from "../runtime/getVariables";
+export { dropAuthoredCompositionFiles } from "../compositionSource";
+export { boundMediaSrc } from "../runtime/applyVariableBindings";
 
 export {
   extractCompiledHtmlParityContract,
@@ -66,13 +72,16 @@ export {
   AFTER_FONTS_SCRIPT_TYPE,
   compositionStyle,
   cssStyleMergeKey,
+  isAlwaysAppliedStyle,
   deferScriptsUntilFonts,
   headStyleRuns,
+  INLINED_FILE_ATTR,
   inlineScriptRuns,
   styleElementsFor,
   type CompositionStyle,
   type InlineScriptRun,
 } from "./scriptRuns";
+export { isJavaScriptType } from "./compositionAssembly";
 
 // Static guard
 export {
@@ -84,9 +93,24 @@ export {
 // Composition isolation helpers
 export {
   buildVariablesByCompScript,
+  emitVariablesByCompScript,
+  dedupeFontFaceRules,
   scopeCssToComposition,
   wrapScopedCompositionScript,
 } from "./compositionScoping";
+
+// Size limits on one compile's expansion (shared between bundler and producer)
+export {
+  assertCompositionFileSize,
+  CompositionExpansionBudget,
+  ENTRY_PAGE,
+  isCompositionTooLargeError,
+  MAX_COMPOSITION_HTML_BYTES,
+  MAX_EXPANDED_COMPOSITION_BYTES,
+  MAX_EXPANDED_ELEMENTS,
+  REMOTE_SCRIPTS,
+  REMOTE_STYLESHEETS,
+} from "./compositionSizeLimit";
 
 // Sub-composition inlining (shared between bundler and producer)
 export {
@@ -95,6 +119,7 @@ export {
   type InlineSubCompositionsOptions,
   type InlineSubCompositionsResult,
 } from "./inlineSubCompositions";
+export { extractStandaloneEntryFromIndex, isTemplateEntry } from "./standaloneEntry";
 
 // Sub-composition usability check (shared between the inliner, lint, and the
 // render pre-flight abort) — single source of truth for "is this
@@ -116,4 +141,5 @@ export {
 } from "./mediaRenderIds";
 
 export { ensureExternalScriptTag } from "./externalScripts";
+export { dropAuthoredSvgReferenceAliases } from "./svgSelectorAliases";
 export { emitMountedModuleScripts } from "./importMaps";

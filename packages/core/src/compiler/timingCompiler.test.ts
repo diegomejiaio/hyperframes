@@ -31,17 +31,32 @@ describe("inert region scanning", () => {
     `<!-- <script>${media} -->`,
     `<script><!-- ${media}</script>`,
     `<style><script>${media}</style>`,
-  ])("preserves the existing complete-region boundaries in %j", (region) => {
-    const result = compileTimingAttrs(region + media);
-    expect(result).toEqual({ html: region + compileTimingAttrs(media).html, unresolved: [] });
-    expect(extractResolvedMedia(region + media)).toEqual(extractResolvedMedia(media));
+  ])("matches browser-visible media boundaries in %j", (region) => {
+    const html = region + media;
+    const dom = new JSDOM(html);
+    const visible = [...dom.window.document.querySelectorAll("video")].map((el) => el.id);
+    dom.window.close();
+    expect(extractResolvedMedia(html).map((el) => el.id)).toEqual(visible);
+    const compiled = new JSDOM(compileTimingAttrs(html).html);
+    expect(
+      [...compiled.window.document.querySelectorAll("video")].map((el) =>
+        el.getAttribute("data-end"),
+      ),
+    ).toEqual(visible.map(() => "3"));
+    compiled.window.close();
   });
 
   it.each(["<!--", "<script>", "<style>", "<scripture>", "<stylesheet>"])(
-    "keeps media outside a complete inert region after %j visible",
+    "matches browser-visible media after an unclosed %j prefix",
     (prefix) => {
-      expect(compileTimingAttrs(prefix + media).html).toBe(prefix + compileTimingAttrs(media).html);
-      expect(extractResolvedMedia(prefix + media)).toEqual(extractResolvedMedia(media));
+      const html = prefix + media;
+      const dom = new JSDOM(html);
+      const visible = [...dom.window.document.querySelectorAll("video")].map((el) => el.id);
+      dom.window.close();
+      expect(extractResolvedMedia(html).map((el) => el.id)).toEqual(visible);
+      expect(compileTimingAttrs(html).html).toBe(
+        visible.length ? prefix + compileTimingAttrs(media).html : html,
+      );
     },
   );
 
@@ -78,10 +93,12 @@ describe("inert region scanning", () => {
       const unclosed = prefix.repeat(100_000);
       const hidden = prefix === "<!--" ? `<style>${media}</style>` : `<!--${media}-->`;
       expect(compileTimingAttrs(unclosed + hidden + media)).toEqual({
-        html: unclosed + hidden + compileTimingAttrs(media).html,
+        html: unclosed + hidden + (prefix === "<!--" ? media : compileTimingAttrs(media).html),
         unresolved: [],
       });
-      expect(extractResolvedMedia(unclosed + hidden + media)).toEqual(extractResolvedMedia(media));
+      expect(extractResolvedMedia(unclosed + hidden + media)).toEqual(
+        prefix === "<!--" ? [] : extractResolvedMedia(media),
+      );
     },
   );
 
@@ -105,14 +122,17 @@ describe("opening tag scanning", () => {
   );
 
   it.each(["target", "a>b", "a<b", "a.b[0]"])(
-    "preserves substring-ID matches and delimiter characters for %j",
+    "matches only the actual ID while retaining delimiter characters for %j",
     (id) => {
-      const html = `<video data-id="${id}" data-start="1" data-duration="bad" data-end="4">`;
+      const prefixed = `<video data-id="${id}" data-start="1" data-duration="bad" data-end="4">`;
+      expect(injectDurations(prefixed, [{ id, duration: 3 }])).toBe(prefixed);
+      expect(clampDurations(prefixed, [{ id, duration: 3 }])).toBe(prefixed);
+      const html = `<video id="${id}" data-start="1" data-duration="bad" data-end="4">`;
       expect(injectDurations(html, [{ id, duration: 3 }])).toBe(
-        `<video data-id="${id}" data-start="1" data-duration="3" data-end="4">`,
+        `<video id="${id}" data-start="1" data-duration="3" data-end="4">`,
       );
       expect(clampDurations(html, [{ id, duration: 3 }])).toBe(
-        `<video data-id="${id}" data-start="1" data-duration="3" data-end="4">`,
+        `<video id="${id}" data-start="1" data-duration="3" data-end="4">`,
       );
     },
   );
@@ -166,14 +186,16 @@ describe("opening tag scanning", () => {
     ]);
   });
 
-  it("retains the existing first-greater-than boundary even inside a quoted value", () => {
+  it("preserves a quoted greater-than delimiter while compiling the complete tag", () => {
     const html = '<video title="a>b" data-duration="2">';
     const result = compileTimingAttrs(html);
     expect(result.html).toBe(
-      '<video title="a id="hf-video-0" data-start="0" data-hf-auto-start="" data-has-audio="true">b" data-duration="2">',
+      '<video title="a>b" data-duration="2" id="hf-video-0" data-start="0" data-hf-auto-start="" data-end="2" data-has-audio="true">',
     );
-    expect(result.unresolved.map((el) => el.id)).toEqual(["hf-video-0"]);
-    expect(extractResolvedMedia(html)).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+    expect(extractResolvedMedia(result.html).map((el) => [el.id, el.duration])).toEqual([
+      ["hf-video-0", 2],
+    ]);
   });
 });
 
@@ -374,6 +396,16 @@ describe("compileTimingAttrs", () => {
   });
 });
 
+// 5,000 clips: main rescanned the page once per clip, about a minute for this page.
+const CLIPS = 5_000;
+const manyClips = (attrs: string) =>
+  Array.from(
+    { length: CLIPS },
+    (_, i) => `<audio id="a${i}" src="a.mp3" data-start="1"${attrs}>`,
+  ).join("");
+const eachClip = (duration: number) =>
+  Array.from({ length: CLIPS }, (_, i) => ({ id: `a${i}`, duration }));
+
 describe("injectDurations", () => {
   it("adds data-duration and data-end for resolved elements", () => {
     const html = '<video id="v1" src="a.mp4" data-start="2">';
@@ -390,6 +422,24 @@ describe("injectDurations", () => {
     expect(result).toContain('id="hf-video-0"');
     expect(result).toContain('data-duration="4"');
     expect(result).toContain('data-end="5"');
+  });
+
+  it("writes 5,000 clips' durations in one scan of the page", () => {
+    const started = performance.now();
+    const result = injectDurations(manyClips(""), eachClip(4));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result.match(/data-duration="4" data-end="5"/g)).toHaveLength(CLIPS);
+  });
+
+  it("keeps the first duration when a clip is listed twice, and fills every tag with that id", () => {
+    const html = '<video id="v1" data-start="1"><audio id="v1" data-start="2">';
+    const result = injectDurations(html, [
+      { id: "v1", duration: 4 },
+      { id: "v1", duration: 9 },
+    ]);
+    expect(result).toBe(
+      '<video id="v1" data-start="1" data-duration="4" data-end="5"><audio id="v1" data-start="2" data-duration="4" data-end="6">',
+    );
   });
 
   it("does not overwrite existing data-duration", () => {
@@ -459,6 +509,14 @@ describe("clampDurations", () => {
 
     expect(result).toContain('data-duration="5"');
     expect(result).toContain('data-end="7"');
+  });
+
+  it("clamps 5,000 clips in one scan of the page, the last clamp for a clip winning", () => {
+    const clamps = [...eachClip(3), ...eachClip(2)];
+    const started = performance.now();
+    const result = clampDurations(manyClips(' data-duration="10" data-end="11"'), clamps);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result.match(/data-duration="2" data-end="3"/g)).toHaveLength(CLIPS);
   });
 });
 

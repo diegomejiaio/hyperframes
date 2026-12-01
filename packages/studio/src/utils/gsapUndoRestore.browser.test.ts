@@ -1,16 +1,19 @@
 // Real Chrome: the box GSAP and a stylesheet translate produce together is what no DOM emulation computes.
 import { mkdtempSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import puppeteer, { type Browser } from "puppeteer-core";
-import { build } from "vite";
+import type { Browser } from "puppeteer-core";
+import { build } from "esbuild";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { findSystemChrome } from "../../vite.browser";
+import {
+  closeTestChrome,
+  emptyNodeBuiltins,
+  launchTestChrome,
+  showWithRuntime,
+} from "../../tests/chromeTestUtils";
 import { writeFixture } from "../../tests/e2e/edit-accuracy/grid.mjs";
 
-const require = createRequire(import.meta.url);
 const CROP = "inset(0px 40px 0px 0px)";
 // Real Chrome on a loaded Windows runner exceeds Vitest's 5s test and 10s hook defaults.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -20,29 +23,26 @@ let softReloadBundle: string;
 
 async function bundle(file: string, name: string): Promise<string> {
   const out = await build({
-    configFile: false,
-    logLevel: "silent",
-    resolve: {
-      alias: { canvas: fileURLToPath(new URL("../shims/canvasBrowserStub.js", import.meta.url)) },
-    },
-    build: {
-      write: false,
-      minify: false,
-      lib: { entry: fileURLToPath(new URL(file, import.meta.url)), formats: ["iife"], name },
-    },
+    entryPoints: [fileURLToPath(new URL(file, import.meta.url))],
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "iife",
+    globalName: name,
+    alias: { canvas: fileURLToPath(new URL("../shims/canvasBrowserStub.js", import.meta.url)) },
+    plugins: [emptyNodeBuiltins],
+    define: { "import.meta.env": "{}" },
   });
-  return (Array.isArray(out) ? out[0]! : (out as { output: [{ code: string }] })).output[0].code;
+  return out.outputFiles[0]!.text;
 }
 
 beforeAll(async () => {
-  const executablePath = findSystemChrome();
-  if (!executablePath) throw new Error("no Chrome found: set HYPERFRAMES_BROWSER_PATH");
-  browser = await puppeteer.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
+  browser = await launchTestChrome();
   undoBundle = await bundle("./gsapUndoRestore.ts", "hfUndo");
   softReloadBundle = await bundle("./gsapSoftReload.ts", "hfSoftReload");
 });
 
-afterAll(() => browser?.close());
+afterAll(() => closeTestChrome(browser));
 
 type Spec = { gsap: string; placement: string; rotation: number; time: number };
 
@@ -53,16 +53,7 @@ async function openCase(spec: Spec, moduleBundle: string) {
   const restored = readFileSync(join(dir, "index.html"), "utf8");
   const page = await browser.newPage();
   await page.setViewport({ width: 1920, height: 1080 });
-  await page.setRequestInterception(true);
-  // Only the fixture's GSAP CDN script is served; anything else is refused, never fetched.
-  page.on("request", (request) =>
-    request.url().endsWith("/gsap.min.js")
-      ? request.respond({ body: readFileSync(require.resolve("gsap/dist/gsap.min.js"), "utf8") })
-      : request.abort("blockedbyclient"),
-  );
-  await page.setContent(restored, { waitUntil: "load" });
-  await page.evaluate(readFileSync(require.resolve("@hyperframes/core/runtime"), "utf8"));
-  await page.waitForFunction(() => "__player" in window);
+  await showWithRuntime(page, restored);
   await page.evaluate(moduleBundle);
   await page.evaluate(
     (time) => (window as unknown as { __player: { seek(t: number): void } }).__player.seek(time),
@@ -101,7 +92,10 @@ it.each([
       (files, crop, time) => {
         document.getElementById("target")!.style.setProperty("clip-path", crop);
         const undo = (window as unknown as { hfUndo: typeof import("./gsapUndoRestore") }).hfUndo;
-        const iframe = { contentDocument: document, contentWindow: window } as HTMLIFrameElement;
+        const iframe = Object.assign(new EventTarget(), {
+          contentDocument: document,
+          contentWindow: window,
+        }) as unknown as HTMLIFrameElement;
         return undo.applyUndoRestoreToPreview(iframe, "index.html", files, time, () => {});
       },
       { "index.html": { previous, restored } },
@@ -130,7 +124,10 @@ it.each([
       (html, time) => {
         const soft = (window as unknown as { hfSoftReload: typeof import("./gsapSoftReload") })
           .hfSoftReload;
-        const iframe = { contentDocument: document, contentWindow: window } as HTMLIFrameElement;
+        const iframe = Object.assign(new EventTarget(), {
+          contentDocument: document,
+          contentWindow: window,
+        }) as unknown as HTMLIFrameElement;
         const script = soft.extractGsapScriptText(html)!;
         return soft.applySoftReload(iframe, script, {
           currentTimeOverride: time,

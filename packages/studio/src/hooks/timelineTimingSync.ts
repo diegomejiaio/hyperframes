@@ -5,14 +5,11 @@
 import { type TimelineElement, usePlayerStore } from "../player/store/playerStore";
 import {
   applySoftReload,
-  applySoftReloadFinalization,
   extractGsapScriptText,
   readNestedFiles,
   settleNestedReads,
 } from "../utils/gsapSoftReload";
-import { furthestClipEndFromDocument } from "../player/lib/timelineElementHelpers";
 import type { RecordEditInput } from "../utils/studioFileHistory";
-import { patchDocumentRootDuration } from "./timelineEditingGsap";
 import {
   GsapOwnershipProtocolError,
   GsapPreviewConvergenceError,
@@ -30,6 +27,9 @@ import {
   type StudioProjectFileWriter,
 } from "../utils/studioFileMutationCoordinator";
 import { studioApiFetch } from "../utils/studioApiFetch";
+import { createStudioSaveHttpError } from "../utils/studioSaveDiagnostics";
+import { moveLiveTweens } from "../utils/gsapLiveRetime";
+import { rebindIframeTiming } from "./sealedTimingQueue";
 
 export async function readFileContent(projectId: string, targetPath: string): Promise<string> {
   if (targetPath.includes("\0") || targetPath.includes("..")) {
@@ -39,7 +39,9 @@ export async function readFileContent(projectId: string, targetPath: string): Pr
     `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(targetPath)}`,
   );
   if (!response.ok) {
-    throw new Error(`Failed to read ${targetPath}`);
+    throw await createStudioSaveHttpError(response, `Failed to read ${targetPath}`, {
+      path: targetPath,
+    });
   }
   const data = (await response.json()) as { content?: string };
   if (typeof data.content !== "string") {
@@ -48,43 +50,9 @@ export async function readFileContent(projectId: string, targetPath: string): Pr
   return data.content;
 }
 
-/** Best-effort live-iframe wrapper for patchDocumentRootDuration (see timelineEditingGsap). */
-function patchIframeRootDuration(iframe: HTMLIFrameElement | null, contentEnd: number): void {
-  try {
-    patchDocumentRootDuration(iframe?.contentDocument ?? null, contentEnd);
-  } catch {
-    // Cross-origin or mid-navigation — file save is enqueued; iframe patch is best-effort.
-  }
-}
-
-/** Keep the duration readout and live root aligned with optimistically patched clips. */
-export function syncPreviewContentDuration(iframe: HTMLIFrameElement | null): void {
-  const end = furthestClipEndFromDocument(iframe?.contentDocument ?? null);
-  if (end > 0) {
-    usePlayerStore.getState().setDuration(end);
-    patchIframeRootDuration(iframe, end);
-  }
-}
-
-/** Restore both store and live-root duration when a timing persist fails. */
-export function captureDurationRollback(iframe: HTMLIFrameElement | null): () => void {
-  const previousDuration = usePlayerStore.getState().duration;
-  return () => {
-    if (usePlayerStore.getState().duration === previousDuration) return;
-    usePlayerStore.getState().setDuration(previousDuration);
-    patchIframeRootDuration(iframe, previousDuration);
-  };
-}
-
-/** Re-derive live timing windows without re-executing composition scripts.
- * Works for zero-GSAP compositions; false asks the caller to full-reload. */
-function rebindPreviewTiming(iframe: HTMLIFrameElement | null, currentTime: number): boolean {
-  return applySoftReloadFinalization(iframe, currentTime);
-}
-
 /**
- * Sync the live preview after a TIMING-ONLY edit (move / resize), preferring a
- * soft reload over the full iframe reload that flashes every clip.
+ * Sync the live preview after a timing-only edit (move / resize): move the live tweens when only
+ * their timing changed, else a soft reload rather than the full reload that flashes every clip.
  *
  * Why this is safe WITHOUT re-deriving timeline elements: a move/resize commit has
  * already (a) patched the live DOM timing attributes, (b) updated the store's
@@ -107,7 +75,7 @@ function rebindPreviewTiming(iframe: HTMLIFrameElement | null, currentTime: numb
  *   REWRITE (the clip has no domId so no id-addressed tweens, the delta was
  *   zero, or the server confirmed a no-op). Every script is unchanged and the
  *   timing attributes are already live-patched, so (when `rebindWhenUnmutated`
- *   allows it) `rebindPreviewTiming` re-seeks + rebinds and the runtime
+ *   allows it) `rebindIframeTiming` re-seeks + rebinds and the runtime
  *   re-derives the clip windows from the live DOM — no script re-execution,
  *   no full-reload blink. This covers comps with zero GSAP scripts too; only
  *   a missing iframe/runtime hook falls back to the full reload.
@@ -116,27 +84,37 @@ function rebindPreviewTiming(iframe: HTMLIFrameElement | null, currentTime: numb
  *   script is now stale, so a rebind against it would show wrong positions →
  *   full-reload.
  */
-function syncTimingEditPreview(
+async function syncTimingEditPreview(
   iframe: HTMLIFrameElement | null,
   outcome: GsapMutationStatus,
-  currentTime: number,
+  projectId: string | null,
   reloadPreview: () => void,
   rebindWhenUnmutated: boolean,
-  nestedFiles: Map<string, string> | null | undefined,
-): void {
+): Promise<void> {
+  const currentTime = () => usePlayerStore.getState().currentTime;
   if (!outcome.mutated && rebindWhenUnmutated) {
-    if (!rebindPreviewTiming(iframe, currentTime)) reloadPreview();
+    rebindIframeTiming(iframe, currentTime, reloadPreview);
     return;
   }
-  if (!iframe || !outcome.scriptText) {
+  const { scriptText } = outcome;
+  if (!iframe || !scriptText) {
     reloadPreview();
     return;
   }
-  const result = applySoftReload(iframe, outcome.scriptText, {
+  if (await moveLiveTweens(iframe, scriptText, currentTime(), reloadPreview, outcome)) return;
+  const nestedFiles = await settleNestedReads(
+    projectId
+      ? readNestedFiles(iframe, scriptText, (path) => readFileContent(projectId, path))
+      : null,
+  );
+  const result = applySoftReload(iframe, scriptText, {
     onAsyncFailure: reloadPreview,
-    currentTimeOverride: currentTime,
+    currentTimeOverride: currentTime(),
     authoredHtml: outcome.after,
+    previousHtml: outcome.before,
+    timingEdit: true,
     nestedFiles,
+    version: outcome.revision,
   });
   if (result === "cannot-soft-reload") reloadPreview();
 }
@@ -170,21 +148,12 @@ export async function finishTimelineTimingFallback(input: {
       return;
     }
   }
-  const { projectId } = input;
-  const nestedFiles = await settleNestedReads(
-    projectId && outcome.scriptText
-      ? readNestedFiles(input.iframe, outcome.scriptText, (path) =>
-          readFileContent(projectId, path),
-        )
-      : null,
-  );
-  syncTimingEditPreview(
+  await syncTimingEditPreview(
     input.iframe,
     outcome,
-    usePlayerStore.getState().currentTime,
+    input.projectId,
     input.reloadPreview,
     input.rebindWhenUnmutated,
-    nestedFiles,
   );
 }
 

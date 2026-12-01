@@ -1,3 +1,4 @@
+import { decodedUrlPath } from "@hyperframes/parsers";
 import { buildProjectApiPath } from "../../utils/projectRouting";
 import { MAX_VISIBLE_THUMBNAIL_FRAMES } from "../lib/timelineViewportBudgets";
 
@@ -11,7 +12,23 @@ export interface ThumbnailStripLayout {
 /** Quantize request identities so a pixel-by-pixel resize does not thrash the cache. */
 export function quantizeThumbnailFrameCount(frameCount: number): number {
   const safeCount = Math.max(1, Number.isFinite(frameCount) ? Math.ceil(frameCount) : 1);
-  return Math.min(MAX_VISIBLE_THUMBNAIL_FRAMES, 2 ** Math.ceil(Math.log2(safeCount)));
+  const cap = 2 ** Math.floor(Math.log2(MAX_VISIBLE_THUMBNAIL_FRAMES));
+  return Math.min(cap, 2 ** Math.ceil(Math.log2(safeCount)));
+}
+
+/**
+ * The decoded frame tile `index` of `tileCount` shows, of a strip's `frameCount`: the last tile
+ * shows the clip's last frame; the others the slice (videoThumbnailTimestamps) holding their centre.
+ */
+export function thumbnailFrameForTile(
+  index: number,
+  tileCount: number,
+  frameCount: number,
+): number {
+  if (frameCount < 2) return 0;
+  if (tileCount > 1 && index >= tileCount - 1) return frameCount - 1;
+  const slices = frameCount - 1;
+  return Math.min(slices - 1, Math.floor(((index + 0.5) * slices) / tileCount));
 }
 
 /**
@@ -19,11 +36,11 @@ export function quantizeThumbnailFrameCount(frameCount: number): number {
  * abort signal, so an unmounted clip cannot leave Blink retaining a pending
  * image request and its former React tree.
  */
-export function probeImageAspect(
+export function probeImageSize(
   imageSrc: string,
   signal: AbortSignal,
   tolerateSvgError = false,
-): Promise<number> {
+): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const image = new Image();
     const cleanup = () => {
@@ -46,13 +63,13 @@ export function probeImageAspect(
       cleanup();
       resolve(
         image.naturalWidth > 0 && image.naturalHeight > 0
-          ? image.naturalWidth / image.naturalHeight
-          : 16 / 9,
+          ? { width: image.naturalWidth, height: image.naturalHeight }
+          : { width: 1920, height: 1080 },
       );
     };
     image.onerror = () => {
       cleanup();
-      if (tolerateSvgError && /\.svg($|\?)/i.test(imageSrc)) resolve(16 / 9);
+      if (tolerateSvgError && /\.svg($|\?)/i.test(imageSrc)) resolve({ width: 1920, height: 1080 });
       else reject(new Error("Image thumbnail failed to load"));
     };
     signal.addEventListener("abort", onAbort, { once: true });
@@ -78,6 +95,10 @@ export function computeThumbnailStrip(
   return { frameW, frameCount };
 }
 
+export function authoredSrcPath(src: string): string {
+  return /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(src) ? src : decodedUrlPath(src);
+}
+
 /**
  * Percent-encode each segment of a composition-relative media path so filenames
  * containing spaces, parentheses, a U+202F narrow no-break space (the macOS
@@ -92,51 +113,43 @@ export function encodePreviewPath(relativePath: string): string {
   return relativePath.split("/").map(encodeURIComponent).join("/");
 }
 
+/** True when a project-relative `path` has a `..` segment, which the browser resolves above the project. */
+export function climbsOut(path: string): boolean {
+  return path.split("/").includes("..");
+}
+
 /**
- * Resolve a timeline element's media src to a URL loadable from the studio
- * (parent) document. Composition-relative paths (e.g. "assets/image.png") are
- * routed through the project preview endpoint with each segment encoded.
- *
- * External http(s), `data:`, and `blob:` URLs pass through untouched. A
- * same-origin absolute URL outside the project preview endpoint is the browser's
- * resolved form of a root-relative authored path, so route it back through the
- * active project instead of accidentally fetching the Studio shell.
+ * A timeline element's media src as a file on this project's preview route (query dropped: the host adds
+ * options), or an external http(s), `data:` or `blob:` URL; "" (load nothing) for any other API route or a climb.
  */
 export function resolveMediaPreviewUrl(
   src: string,
   projectId: string,
   studioOrigin?: string,
 ): string {
-  if (!src) return src;
-  if (/^(?:data:|blob:)/i.test(src)) return src;
-
-  let relativePath = src;
-  let suffix = "";
+  if (!src || /^(?:data:|blob:)/i.test(src)) return src;
+  let relativePath: string | null = src;
+  let hash = "";
   if (/^https?:/i.test(src)) {
-    let parsed: URL;
-    try {
-      parsed = new URL(src);
-    } catch {
-      return src;
-    }
-    if (!studioOrigin || parsed.origin !== studioOrigin) return src;
-    const previewPath = new URL(buildProjectApiPath(projectId, `/preview/`), studioOrigin).pathname;
-    if (parsed.pathname.startsWith(previewPath)) return src;
-    if (parsed.pathname.startsWith("/api/")) return src;
-    try {
-      relativePath = parsed.pathname
-        .replace(/^\/+/, "")
-        .split("/")
-        .map(decodeURIComponent)
-        .join("/");
-    } catch {
-      return src;
-    }
-    suffix = `${parsed.search}${parsed.hash}`;
+    if (!URL.canParse(src)) return "";
+    const url = new URL(src);
+    if (url.origin !== studioOrigin) return src;
+    relativePath = sameOriginProjectPath(url, projectId);
+    hash = url.hash;
   }
+  const path = relativePath?.replace(/^\/+/, "");
+  if (path === undefined || climbsOut(path)) return "";
+  return buildProjectApiPath(projectId, `/preview/${encodePreviewPath(path)}${hash}`);
+}
 
-  return buildProjectApiPath(
-    projectId,
-    `/preview/${encodePreviewPath(relativePath.replace(/^\/+/, ""))}${suffix}`,
-  );
+/** The project file a same-origin `url` names (a rooted path is one), or null for any other API route. */
+function sameOriginProjectPath(url: URL, projectId: string): string | null {
+  const previewPath = new URL(buildProjectApiPath(projectId, `/preview/`), url.origin).pathname;
+  const inPreview = url.pathname.startsWith(previewPath);
+  if (!inPreview && url.pathname.startsWith("/api/")) return null;
+  try {
+    return decodeURIComponent(url.pathname.slice(inPreview ? previewPath.length : 0));
+  } catch {
+    return null;
+  }
 }

@@ -114,7 +114,6 @@ function postCutBatch(
       elementDuration: number;
       playbackStart?: number;
       playbackRate?: number;
-      isComposition?: boolean;
     }>;
   }>,
 ): Promise<Response> {
@@ -1231,6 +1230,44 @@ describe("registerFileRoutes", () => {
     expect(response.headers.get("etag")).toBe(payload.version);
   });
 
+  it("names a cut's right half from the file's own id, whatever id the request carries", async () => {
+    const projectDir = createProjectDir();
+    const before = `<style>#a { color: blue; }</style>
+<div id="a" data-hf-id="h1" data-start="0" data-duration="4">A</div>
+<script data-hyperframes-gsap>
+const tl = gsap.timeline();
+tl.to("#a", { x: 100, duration: 1 }, 3);
+</script>`;
+    writeFileSync(join(projectDir, "index.html"), before);
+    const app = new Hono();
+    registerFileRoutes(app, createAdapter(projectDir));
+
+    const response = await postCutBatch(app, [
+      {
+        path: "index.html",
+        expectedVersion: fileContentVersion(before),
+        targets: [
+          {
+            target: { hfId: "h1", id: "t{} main { display: none } #t" },
+            originalId: "x{} body { display: none } #q",
+            splitTime: 2,
+            elementStart: 0,
+            elementDuration: 4,
+          },
+        ],
+      },
+    ]);
+    const after = readFileSync(join(projectDir, "index.html"), "utf-8");
+
+    expect(response.status).toBe(200);
+    expect(after).not.toContain("display");
+    expect(after.match(/<style>[\s\S]*?<\/style>/)![0].replace(/\s+/g, "")).toBe(
+      "<style>#a{color:blue;}#a-split{color:blue;}</style>",
+    );
+    expect(after).toContain('id="a-split"');
+    expect(after).toContain('"#a-split"');
+  });
+
   it("folds multiple same-file cuts and writes one canonical file result", async () => {
     const projectDir = createProjectDir();
     const before =
@@ -1403,6 +1440,38 @@ describe("registerFileRoutes", () => {
     expect(readFileSync(join(projectDir, "index.html"), "utf-8")).toBe(beforeA);
     expect(readFileSync(join(projectDir, "b.html"), "utf-8")).toBe(beforeB);
   });
+
+  it.each([
+    ["a missing clip", { id: "ghost" }, 2, 4, "Cut target was not found in index.html"],
+    [
+      "a cut past the clip's end",
+      { id: "a" },
+      9,
+      4,
+      "Cut point was outside the clip's start and end in index.html",
+    ],
+  ])(
+    "says which way a cut was refused: %s",
+    async (_name, target, splitTime, elementDuration, said) => {
+      const projectDir = createProjectDir();
+      const before = '<div id="a" data-start="0" data-duration="4">A</div><div id="bare">B</div>';
+      writeFileSync(join(projectDir, "index.html"), before);
+      const app = new Hono();
+      registerFileRoutes(app, createAdapter(projectDir));
+
+      const response = await postCutBatch(app, [
+        {
+          path: "index.html",
+          expectedVersion: fileContentVersion(before),
+          targets: [{ target, originalId: target.id, splitTime, elementStart: 0, elementDuration }],
+        },
+      ]);
+
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as { error: string }).error).toBe(said);
+      expect(readFileSync(join(projectDir, "index.html"), "utf-8")).toBe(before);
+    },
+  );
 
   it("serializes rapid cuts so a stale successor cannot fragment the first result", async () => {
     const projectDir = createProjectDir();
@@ -1852,6 +1921,30 @@ const tl = gsap.timeline({ paused: true });
       error: "raw JavaScript expressions are not accepted",
     });
     expect(readFileSync(join(projectDir, "comp.html"), "utf8")).toBe(FROMTO_COMP);
+  });
+
+  it("keeps a saved ease that holds a script end tag inside the script", async () => {
+    const projectDir = createProjectDir();
+    writeHtml(projectDir, "comp.html", FROMTO_COMP);
+    const app = new Hono();
+    registerFileRoutes(app, createAdapter(projectDir));
+    const animation = await getFirstAnimation(app, "comp.html");
+    const scriptsBefore = parseHTML(FROMTO_COMP).document.querySelectorAll("script").length;
+
+    const response = await app.request("http://localhost/projects/demo/gsap-mutations/comp.html", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "update-meta",
+        animationId: animation.id,
+        updates: { ease: "none</script><script>window.injected = 1</script>" },
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    const saved = readFileSync(join(projectDir, "comp.html"), "utf8");
+    expect(saved).not.toContain("</script><script>window.injected");
+    expect(parseHTML(saved).document.querySelectorAll("script")).toHaveLength(scriptsBefore);
   });
 
   it("update-from-property updates a fromTo start value in place", async () => {
@@ -2702,6 +2795,127 @@ tl.to("#box", { motionPath: { path: [{ x: 0, y: 0 }, { x: 100, y: 100 }] }, dura
     expect(result.after).not.toContain("motionPath");
   });
 
+  const trimmed = ['"100%": { x: 48 }', "duration: 1 }, 1);"];
+  const kept = ['"33.333%": { x: 48 }', "duration: 3 }, 1);"];
+  const host = (length: string, root = 'data-duration="8"') => ({
+    "index.html": `<!DOCTYPE html><html><body><div data-composition-id="main" ${root}><div data-composition-id="sub" data-composition-src="sub.html" ${length}></div></div></body></html>`,
+  });
+  const scopedStyle = '<head><style>[data-composition-id="main"] div { color: red }</style></head>';
+  it.each([
+    [
+      "ends the tween it edits on its last key",
+      "index.html",
+      'data-composition-id="main" data-duration="8"',
+      {},
+      trimmed,
+    ],
+    [
+      "ends it past a scoped style naming the root",
+      "index.html",
+      'data-composition-id="main" data-duration="8"',
+      {},
+      trimmed,
+      scopedStyle,
+    ],
+    ["ends it in a file with no composition root", "index.html", 'data-duration="8"', {}, trimmed],
+    [
+      "keeps the tail of a root whose length is its timeline",
+      "index.html",
+      'data-composition-id="main"',
+      {},
+      kept,
+    ],
+    [
+      "ends it in a sub-composition whose host gives its length",
+      "sub.html",
+      'data-composition-id="sub"',
+      host('data-duration="4"'),
+      trimmed,
+    ],
+    [
+      "ends it in a sub-composition whose host gives its end",
+      "sub.html",
+      'data-composition-id="sub"',
+      host('data-end="4"'),
+      trimmed,
+    ],
+    [
+      "keeps the tail of a sub-composition whose host gives none",
+      "sub.html",
+      'data-composition-id="sub"',
+      host(""),
+      kept,
+    ],
+    [
+      "keeps the tail of a sub-composition in an unsized root",
+      "sub.html",
+      'data-composition-id="sub"',
+      host('data-duration="4"', ""),
+      kept,
+    ],
+    [
+      "keeps the tail of an unsized root no host mounts",
+      "demo.html",
+      'data-composition-id="main"',
+      {},
+      kept,
+    ],
+    [
+      "keeps the tail of a composition its template-wrapped host gives no length",
+      "inner.html",
+      "",
+      {
+        ...host('data-duration="4"'),
+        "sub.html":
+          '<template><div data-composition-id="sub"><div data-composition-src="inner.html"></div></div></template>',
+      },
+      kept,
+    ],
+  ])(
+    "a keyframe write %s, and leaves other tails alone",
+    async (_, file, root, mounts, written, head = "") => {
+      const projectDir = createProjectDir();
+      for (const [name, html] of Object.entries(mounts)) writeHtml(projectDir, name, html);
+      const authored = `tl.to("#other", { keyframes: { "0%": { x: 0 }, "50%": { x: 90 } }, duration: 2 }, 0);`;
+      writeHtml(
+        projectDir,
+        file,
+        `<!DOCTYPE html><html>${head}<body ${root}>
+<div id="box"></div><div id="other"></div>
+<script data-hyperframes-gsap>
+const tl = gsap.timeline();
+tl.to("#box", { keyframes: { "0%": { x: 300 } }, duration: 3 }, 1);
+${authored}
+</script>
+</body></html>`,
+      );
+      const app = new Hono();
+      registerFileRoutes(app, createAdapter(projectDir));
+
+      const anim = await getFirstAnimation(app, file);
+      const res = await app.request(`http://localhost/projects/demo/gsap-mutations/${file}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "replace-with-keyframes",
+          animationId: anim.id,
+          targetSelector: "#box",
+          position: 1,
+          duration: 3,
+          keyframes: [
+            { percentage: 0, properties: { x: 300 } },
+            { percentage: 33.333, properties: { x: 48 } },
+          ],
+        }),
+      });
+      const result = (await res.json()) as { ok: boolean; after: string };
+
+      expect(result.ok).toBe(true);
+      for (const text of written) expect(result.after).toContain(text);
+      expect(result.after).toContain(authored);
+    },
+  );
+
   it("edits a template-wrapped tween in place, preserving gsap.set and the IIFE", async () => {
     const projectDir = createProjectDir();
     writeComp(projectDir, "scene.html", TEMPLATE_COMP);
@@ -2740,6 +2954,30 @@ tl.to("#box", { motionPath: { path: [{ x: 0, y: 0 }, { x: 100, y: 100 }] }, dura
     expect(result.after).toContain("(function () {");
     // The variable target was not flattened to a string-literal selector
     expect(result.after).toContain("tl.to(kicker,");
+  });
+
+  it.each([
+    ["#b", false],
+    ["#p", true],
+  ])("shifting %s pins #p before its first key: %s", async (targetSelector, held) => {
+    const dir = createProjectDir();
+    writeHtml(
+      dir,
+      "index.html",
+      `<!DOCTYPE html><html><body><script data-hyperframes-gsap>
+const tl = gsap.timeline({ paused: true });
+tl.to("#p", { keyframes: { "0%": { x: -150 }, "100%": { x: 0 } }, duration: 2 }, 1.2);
+tl.to("#b", { duration: 1, x: 200 }, 2);
+</script></body></html>`,
+    );
+    const app = new Hono();
+    registerFileRoutes(app, createAdapter(dir));
+    const res = await app.request("http://localhost/projects/demo/gsap-mutations/index.html", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "shift-positions", targetSelector, delta: 1 }),
+    });
+    expect(((await res.json()) as { after: string }).after.includes("hf-hold")).toBe(held);
   });
 
   it("shift-positions-batch equals sequential single shifts (atomic multi-clip)", async () => {

@@ -11,7 +11,8 @@
  * `captureHdrResources.ts`.
  */
 
-import { readSync, closeSync } from "fs";
+import { readSync } from "fs";
+import type { HdrFrameLease, HdrFrameWindows } from "./hdrFrameWindows.js";
 import { join } from "path";
 import {
   type CaptureSession,
@@ -19,6 +20,7 @@ import {
   type HdrTransfer,
   type ElementStackingInfo,
   type HfTransitionMeta,
+  TRANSITIONS,
   captureAlphaPng,
   applyDomLayerMask,
   removeDomLayerMask,
@@ -29,6 +31,7 @@ import {
   blitRgb48leAffine,
   parseTransformMatrix,
   convertTransfer,
+  isVideoHiddenBeforeStreamStart,
 } from "@hyperframes/engine";
 import type { ProducerLogger } from "../logger.js";
 import { type HdrImageTransferCache } from "./hdrImageTransferCache.js";
@@ -90,6 +93,49 @@ function resolveBlitOpacity(opacity: number): number | undefined {
  */
 export type HdrTransitionMeta = HfTransitionMeta;
 
+const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+/**
+ * The page's `window.__hf.transitions`, kept only where it is well formed:
+ * finite non-negative `time` and `duration` and string scene ids. A `shader`
+ * that is not a string or not a registered transition is dropped, which gives
+ * the crossfade the layered path already uses for a transition with no shader.
+ */
+export function sanitizeTransitionMeta(
+  raw: unknown,
+  warn: (message: string, meta: Record<string, unknown>) => void,
+): HdrTransitionMeta[] {
+  if (!Array.isArray(raw)) return [];
+  const kept: HdrTransitionMeta[] = [];
+  for (const [index, entry] of raw.entries()) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      !isTime(entry.time) ||
+      !isTime(entry.duration) ||
+      typeof entry.fromScene !== "string" ||
+      typeof entry.toScene !== "string"
+    ) {
+      warn("[Render] Ignoring malformed shader transition entry", { index });
+      continue;
+    }
+    const { shader } = entry;
+    const known = typeof shader === "string" && Object.hasOwn(TRANSITIONS, shader);
+    if (shader !== undefined && !known) {
+      warn("[Render] Unknown shader transition; using crossfade", { index });
+    }
+    kept.push({
+      time: entry.time,
+      duration: entry.duration,
+      ease: typeof entry.ease === "string" ? entry.ease : "",
+      fromScene: entry.fromScene,
+      toScene: entry.toScene,
+      ...(known ? { shader } : {}),
+    });
+  }
+  return kept;
+}
+
 /** Pre-computed frame range for an active transition. */
 export interface TransitionRange extends HdrTransitionMeta {
   startFrame: number;
@@ -132,23 +178,24 @@ function cropRgb48le(
  */
 export interface HdrVideoFrameSource {
   dir: string;
-  rawPath: string;
-  fd: number;
+  windows: HdrFrameWindows;
   width: number;
   height: number;
   frameSize: number;
-  frameCount: number;
+  readonly frameCount: number;
   scratch: Buffer;
-  /** The raw file contains one playable source cycle and must wrap at EOF. */
+  /** The playable range is one source cycle and must wrap at its end. */
   loop?: boolean;
+  mediaStart?: number;
+  videoStartSeconds?: number;
 }
 
 export function closeHdrVideoFrameSource(source: HdrVideoFrameSource, log?: ProducerLogger): void {
   try {
-    closeSync(source.fd);
+    source.windows.close();
   } catch (err) {
-    log?.warn("Failed to close HDR raw frame file", {
-      rawPath: source.rawPath,
+    log?.warn("Failed to close HDR raw frame windows", {
+      dir: source.dir,
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -166,8 +213,7 @@ export function resolveHdrVideoFrameIndex(
   return loop ? frameIndex % frameCount : Math.min(frameIndex, frameCount - 1);
 }
 
-// fallow-ignore-next-line complexity
-export function blitHdrVideoLayer(
+export async function blitHdrVideoLayer(
   canvas: Buffer,
   el: ElementStackingInfo,
   time: number,
@@ -180,7 +226,7 @@ export function blitHdrVideoLayer(
   sourceTransfer?: HdrTransfer,
   targetTransfer?: HdrTransfer,
   hdrPerf?: HdrPerfCollector,
-): void {
+): Promise<void> {
   const frameSource = hdrVideoFrameSources.get(el.id);
   const startTime = hdrStartTimes.get(el.id);
   if (!frameSource || startTime === undefined || el.opacity <= 0) {
@@ -198,12 +244,46 @@ export function blitHdrVideoLayer(
     frameSource.loop,
   );
   if (effectiveIndex === null) return;
-  const frameOffset = effectiveIndex * frameSource.frameSize;
+  const mediaTime = (frameSource.mediaStart ?? 0) + effectiveIndex / fps;
+  if (isVideoHiddenBeforeStreamStart(frameSource.videoStartSeconds, mediaTime)) return;
 
+  if (hdrPerf) hdrPerf.hdrVideoLayerBlits += 1;
+  const lease = await frameSource.windows.lease(effectiveIndex);
+  if (!lease) return;
   try {
-    if (hdrPerf) hdrPerf.hdrVideoLayerBlits += 1;
+    blitScratchFrameWithoutYielding(
+      canvas,
+      el,
+      frameSource,
+      lease,
+      width,
+      height,
+      log,
+      sourceTransfer,
+      targetTransfer,
+      hdrPerf,
+    );
+  } finally {
+    lease.release();
+  }
+}
+
+// fallow-ignore-next-line complexity
+function blitScratchFrameWithoutYielding(
+  canvas: Buffer,
+  el: ElementStackingInfo,
+  frameSource: HdrVideoFrameSource,
+  lease: HdrFrameLease,
+  width: number,
+  height: number,
+  log: ProducerLogger | undefined,
+  sourceTransfer: HdrTransfer | undefined,
+  targetTransfer: HdrTransfer | undefined,
+  hdrPerf: HdrPerfCollector | undefined,
+): void {
+  try {
     const bytesRead = timeHdrPhase(hdrPerf, "hdrVideoReadDecodeMs", () =>
-      readSync(frameSource.fd, frameSource.scratch, 0, frameSource.frameSize, frameOffset),
+      readSync(lease.fd, frameSource.scratch, 0, frameSource.frameSize, lease.offset),
     );
     if (bytesRead !== frameSource.frameSize) return;
     const hdrRgb = frameSource.scratch;
@@ -260,7 +340,7 @@ export function blitHdrVideoLayer(
       if (matrix && !isTranslationOnly) {
         if (clipped && log) {
           log.debug(
-            `HDR clip rect on affine-transformed element ${el.id} — clip not applied (affine scissor not yet supported)`,
+            `HDR clip rect on affine-transformed element ${el.id}: clip not applied (affine scissor not yet supported)`,
           );
         }
         blitRgb48leAffine(
@@ -349,7 +429,7 @@ export function blitHdrImageLayer(
     return;
   }
   if (el.clipRect && log) {
-    log.debug(`HDR clip rect on image element ${el.id} — clip not yet supported for images`);
+    log.debug(`HDR clip rect on image element ${el.id}: clip not yet supported for images`);
   }
 
   try {
@@ -578,7 +658,7 @@ export async function compositeHdrFrame(
           hdrPerf,
         );
       } else {
-        blitHdrVideoLayer(
+        await blitHdrVideoLayer(
           canvas,
           layer.element,
           time,
@@ -622,7 +702,7 @@ export async function compositeHdrFrame(
             startTime,
             localTime: localTime.toFixed(3),
             hdrFrameNum: frameNum,
-            rawPath: frameSource?.rawPath ?? null,
+            dir: frameSource?.dir ?? null,
             frameCount: frameSource?.frameCount ?? null,
           });
         }

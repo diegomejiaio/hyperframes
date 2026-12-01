@@ -19,10 +19,11 @@ afterEach(() => {
 });
 
 describe("undo that reloads the preview", () => {
-  it("keeps the timeline's clips until the reloaded preview reports its own", async () => {
+  it("keeps the timeline's clips and selection until the reloaded preview reports its own", async () => {
     const clips = [{ id: "a" }, { id: "b" }] as unknown as TimelineElement[];
     usePlayerStore.getState().setElements(clips);
     usePlayerStore.getState().setTimelineReady(true);
+    usePlayerStore.getState().setSelectedElementId("a");
     const reloadPreview = vi.fn();
     let sync: ReturnType<typeof usePreviewPersistence>["syncHistoryPreviewAfterApply"] | null =
       null;
@@ -46,7 +47,11 @@ describe("undo that reloads the preview", () => {
 
     expect(reloadPreview).toHaveBeenCalledTimes(1);
     const player = usePlayerStore.getState();
-    expect([player.elements, player.timelineReady]).toEqual([clips, true]);
+    expect([player.elements, player.timelineReady, player.selectedElementId]).toEqual([
+      clips,
+      true,
+      "a",
+    ]);
   });
 });
 
@@ -78,7 +83,10 @@ describe("undo that re-runs the top-level script over an element of a nested com
       __hfStudioManualEditsApply: vi.fn(),
     };
     return {
-      iframe: { contentWindow, contentDocument: doc } as unknown as HTMLIFrameElement,
+      iframe: Object.assign(new EventTarget(), {
+        contentWindow,
+        contentDocument: doc,
+      }) as unknown as HTMLIFrameElement,
       nwid,
     };
   }
@@ -154,7 +162,10 @@ describe("undo that lands while a newer gesture holds an element", () => {
       __player: { getTime: () => 1, seek: vi.fn() },
       __hfStudioManualEditsApply: vi.fn(),
     };
-    const iframe = { contentWindow, contentDocument: doc } as unknown as HTMLIFrameElement;
+    const iframe = Object.assign(new EventTarget(), {
+      contentWindow,
+      contentDocument: doc,
+    }) as unknown as HTMLIFrameElement;
     const reloadPreview = vi.fn();
     let hook: ReturnType<typeof usePreviewPersistence> | null = null;
     function Harness() {

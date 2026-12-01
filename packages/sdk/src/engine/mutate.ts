@@ -1,3 +1,4 @@
+import { replacementTimelineAssetId } from "@hyperframes/core/timeline-asset-id";
 /**
  * Op handlers for Phase 3a (non-parser ops).
  *
@@ -55,7 +56,7 @@ import {
   patchRemove,
 } from "./patches.js";
 import { upsertCssRule } from "./cssWriter.js";
-import { mintHfId, EXCLUDED_TAGS } from "@hyperframes/core/hf-ids";
+import { mintHfId, EXCLUDED_TAGS, isNonContentElement } from "@hyperframes/core/hf-ids";
 import { EDIT_BASE_X_ATTR, EDIT_BASE_Y_ATTR } from "@hyperframes/core/runtime/position-edits";
 import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
 import { parseGsapScriptAcornForWrite } from "@hyperframes/core/gsap-parser-acorn";
@@ -138,7 +139,7 @@ function validateSetAttribute(name: string, value: string | null): void {
   }
   if (lower.startsWith("on")) {
     throw new Error(
-      `setAttribute: event-handler attributes ("${name}") are not permitted — ` +
+      `setAttribute: event-handler attributes ("${name}") are not permitted: ` +
         `they produce executable HTML that cannot be safely serialized.`,
     );
   }
@@ -168,6 +169,11 @@ export class UnsupportedOpError extends Error {
 
 function targets(target: HfId | HfId[]): HfId[] {
   return Array.isArray(target) ? target : [target];
+}
+
+function resolveEditable(document: Document, id: HfId): Element | null {
+  const el = resolveScoped(document, id);
+  return el && !isNonContentElement(el) ? el : null;
 }
 
 // ─── Op dispatch ────────────────────────────────────────────────────────────
@@ -328,7 +334,7 @@ function planLinkedTiming(
       const tag = el.tagName.toLowerCase();
       return {
         partners: [],
-        refusal: `Linked ${tag} would start after the new end — unlink or trim the ${tag} first.`,
+        refusal: `Linked ${tag} would start after the new end. Unlink or trim the ${tag} first.`,
       };
     }
     partners.push({ id, timing: partnerEdit });
@@ -446,7 +452,7 @@ function handleSetStyle(
 ): MutationResult {
   const result: MutationResult = { forward: [], inverse: [] };
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
     const old = getElementStyles(el);
     setElementStyles(el, styles);
@@ -488,7 +494,7 @@ function handleMoveElement(
   // GSAP-animated transforms instead of being overwritten per-axis.
   const parts: MutationResult[] = [];
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
     if (el.getAttribute(EDIT_BASE_X_ATTR) === null) {
       parts.push(
@@ -515,10 +521,10 @@ function handleMoveElement(
 function handleSetText(parsed: ParsedDocument, ids: HfId[], value: string): MutationResult {
   const result: MutationResult = { forward: [], inverse: [] };
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
     const oldText = getOwnText(el);
-    setOwnText(el, value);
+    if (!setOwnText(el, value)) continue;
     const path = textPath(id);
     // getOwnText always returns string ("" for empty) — use it directly so
     // the forward patch is always op:'replace', not op:'add'. An op:'add' on
@@ -540,11 +546,19 @@ function handleSetAttribute(
   validateSetAttribute(name, value);
   const result: MutationResult = { forward: [], inverse: [] };
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
     const oldValue = el.getAttribute(name);
     const path = attrPath(id, name);
     if (value !== null) {
+      const replacementId =
+        name === "src" ? replacementTimelineAssetId(parsed.document, el, value) : null;
+      if (replacementId !== null) {
+        const idPatch = scalarChange(attrPath(id, "id"), el.getAttribute("id"), replacementId);
+        el.setAttribute("id", replacementId);
+        result.forward.push(idPatch.forward);
+        result.inverse.push(idPatch.inverse);
+      }
       el.setAttribute(name, value);
       const p = scalarChange(path, oldValue, value);
       result.forward.push(p.forward);
@@ -576,7 +590,7 @@ function handleSetTiming(
   let currentScript = origScript;
 
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
 
     const beforeAttributes = {
@@ -731,7 +745,7 @@ function handleSetHold(
 ): MutationResult {
   const result: MutationResult = { forward: [], inverse: [] };
   for (const id of ids) {
-    const el = resolveScoped(parsed.document, id);
+    const el = resolveEditable(parsed.document, id);
     if (!el) continue;
 
     const fields: Array<["start" | "end" | "fill", string]> = [
@@ -862,7 +876,7 @@ function handleAddElement(
   const parentEl =
     parent === null
       ? ((parsed.document as Document & { body?: Element | null }).body ?? null)
-      : resolveScoped(parsed.document, parent);
+      : resolveEditable(parsed.document, parent);
   if (!parentEl) return EMPTY;
 
   const node = parseInsertableFragment(parsed.document, html);
@@ -1048,7 +1062,7 @@ function fragmentCompositionErr(parsed: ParsedDocument): CanResult | null {
   return canErr(
     "E_FRAGMENT_COMPOSITION",
     "Fragment compositions cannot carry variable declarations.",
-    "The composition has no root element to hold data-composition-variables — add a composition root or convert to a full HTML document.",
+    "The composition has no root element to hold data-composition-variables. Add a composition root or convert to a full HTML document.",
   );
 }
 
@@ -1074,7 +1088,7 @@ function invalidVariableIdErr(id: string): CanResult {
   return canErr(
     "E_INVALID_VARIABLE_ID",
     `Variable id ${JSON.stringify(id)} is not a valid identifier.`,
-    "Ids must match /^[A-Za-z_][A-Za-z0-9_-]*$/ — they become CSS custom-property names (--id), data-var-* attribute values, and CLI --variables keys.",
+    "Ids must match /^[A-Za-z_][A-Za-z0-9_-]*$/ because they become CSS custom-property names (--id), data-var-* attribute values, and CLI --variables keys.",
   );
 }
 
@@ -1702,7 +1716,7 @@ function gsapAnimationMissing(parsed: ParsedDocument, animationId: string): CanR
     : canErr(
         "E_TARGET_NOT_FOUND",
         `No GSAP animation found with id "${animationId}".`,
-        "Animation ids are positional and shift after edits — re-read them from comp before dispatching.",
+        "Animation ids are positional and shift after edits. Re-read them from comp before dispatching.",
       );
 }
 
@@ -1819,7 +1833,7 @@ export function validateOp(parsed: ParsedDocument, op: EditOp): CanResult {
         return canErr(
           "E_INVALID_ARGS",
           `declaration.id ("${op.declaration.id}") must match id ("${op.id}").`,
-          "Variable ids are immutable — rename via removeVariableDeclaration + declareVariable.",
+          "Variable ids are immutable. Rename via removeVariableDeclaration + declareVariable.",
         );
       if (
         findVariableDeclaration(

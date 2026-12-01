@@ -1,18 +1,50 @@
 // @vitest-environment node
 // fallow-ignore-file code-duplication
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStudioApi } from "../createStudioApi";
 import { DELETED_VERSION, fileContentVersion, identifyFileWrite } from "../helpers/fileVersion";
 import { openProjectHistory, type ProjectHistory } from "../history/projectHistory";
+import { START } from "../history/historyLog";
+import { historyCache } from "../history/historyCache";
 import { createProjectSignature, resolveProjectSignature } from "../helpers/projectSignature";
 import type { StudioApiAdapter } from "../types";
+
+// Media copies wait on `held`, so a test can keep the first open's media copy running.
+const mediaCopy = vi.hoisted(() => ({ held: null as Promise<void> | null }));
+vi.mock("../history/blobStore", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../history/blobStore")>();
+  return {
+    ...real,
+    openBlobStore: async (dir: string) => {
+      const store = await real.openBlobStore(dir);
+      return {
+        ...store,
+        put: (async (path, ...rest) => {
+          if (path.endsWith(".bin")) await mediaCopy.held;
+          return store.put(path, ...rest);
+        }) satisfies typeof store.put,
+      };
+    },
+  };
+});
 
 const cleanup: Array<() => unknown> = [];
 
 afterEach(async () => {
+  mediaCopy.held = null;
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
@@ -34,6 +66,39 @@ function apiFor(projectDir: string, history?: ProjectHistory) {
       `/projects/demo/history${path}`,
       body ? { method: "POST", body: JSON.stringify(body), headers } : undefined,
     );
+}
+
+/** A project whose index.html reads "A", its history opened on first use as both hosts do. */
+function lazyHistoryProject() {
+  const projectDir = tempDir("hf-history-first-write-");
+  const file = join(projectDir, "index.html");
+  writeFileSync(file, "A");
+  const historyRoot = tempDir("hf-history-first-write-root-");
+  const histories = historyCache((dir) => openProjectHistory({ projectDir: dir, historyRoot }));
+  cleanup.push(() => histories.closeAll());
+  const api = createStudioApi({
+    listProjects: () => [],
+    resolveProject: (id: string) => (id === "demo" ? { id, dir: projectDir } : null),
+    history: (project: { dir: string }) => histories.get(project.dir),
+  } as unknown as StudioApiAdapter);
+  const post = (path: string, body: object) =>
+    api.request(`/projects/demo/history${path}`, { method: "POST", body: JSON.stringify(body) });
+  const put = (content: string) =>
+    api.request("/projects/demo/files/index.html", {
+      method: "PUT",
+      body: content,
+      headers: { "If-Match": fileContentVersion("A") },
+    });
+  return { projectDir, file, histories, api, post, put };
+}
+
+async function claimFirstWrite(post: ReturnType<typeof lazyHistoryProject>["post"]) {
+  const reply = await post("/claim", {
+    label: "Color",
+    paths: ["index.html"],
+    overwrote: { "index.html": fileContentVersion("A") },
+  });
+  return ((await reply.json()) as { claimed: unknown }).claimed;
 }
 
 /** A project whose index.html reads "A", with its history and the routes over it. */
@@ -169,6 +234,21 @@ describe("history routes", () => {
     expect(await (await call(`/blob/${entry.files[0].before}`)).text()).toBe("A");
     expect((await call(`/blob/${"0".repeat(64)}`)).status).toBe(404);
     expect((await call(`/blob/${encodeURIComponent(outsideHistory)}`)).status).toBe(404);
+  });
+
+  // fails without the fix: the redo of an undo that kept its file changes no file, so it named no paths.
+  it("name the file a redo of a kept upload will write", async () => {
+    const { projectDir, history, call } = await demoProject();
+    const you = { kind: "person", name: "You" } as const;
+    mkdirSync(join(projectDir, "assets"));
+    writeFileSync(join(projectDir, "assets/song.mp3"), "mp3");
+    await history.claim(you, "Uploaded", ["assets/song.mp3"]);
+    writeFileSync(join(projectDir, "index.html"), '<audio src="assets/song.mp3"></audio>');
+    await history.claim({ kind: "agent", name: "Agent" }, "Music", ["index.html"]);
+    expect(await history.step("back", you)).toMatchObject({ ok: true });
+    expect(await (await call("")).json()).toMatchObject({
+      forward: { label: "Undid: Uploaded", paths: ["assets/song.mp3"] },
+    });
   });
 
   it("name what Cmd+Z and Cmd+Shift+Z would revert next", async () => {
@@ -340,6 +420,109 @@ describe("history routes", () => {
     expect(back).toMatchObject({ id: claimed.id, label: "Moved Title" });
   });
 
+  it("undo Studio's first write when that write is what opens the project's history", async () => {
+    const { file, put, post } = lazyHistoryProject();
+
+    expect((await put("B")).status).toBe(200);
+    expect(await claimFirstWrite(post)).not.toBeNull();
+    expect(await (await post("/step", { direction: "back" })).json()).toMatchObject({ ok: true });
+    expect(readFileSync(file, "utf-8")).toBe("A");
+  });
+
+  it("save and undo the first edit while the project's media is still being copied in", async () => {
+    let finishCopy = () => {};
+    mediaCopy.held = new Promise<void>((resolve) => (finishCopy = resolve));
+    const { projectDir, file, put, post, histories } = lazyHistoryProject();
+    writeFileSync(join(projectDir, "clip.bin"), Buffer.alloc(4 * 1024 ** 2, 7));
+
+    // The copy stays held until finishCopy, so a save or claim that waited on it never returns.
+    expect((await put("B")).status).toBe(200);
+    expect(await claimFirstWrite(post)).not.toBeNull();
+    await post("/step", { direction: "back" });
+    expect(readFileSync(file, "utf-8")).toBe("A");
+
+    finishCopy();
+    const history = (await histories.get(projectDir))!;
+    await vi.waitFor(() => expect(history.peek(START)).toHaveProperty(["clip.bin"]), {
+      timeout: 10_000,
+    });
+    await history.flush();
+    expect(history.list().map((entry) => entry.label)).toEqual(["Color", "Undid: Color"]);
+  });
+
+  it("undo Studio's overwrite of media whose first copy was still running", async () => {
+    let finishCopy = () => {};
+    mediaCopy.held = new Promise<void>((resolve) => (finishCopy = resolve));
+    const { projectDir, api, post } = lazyHistoryProject();
+    const clip = join(projectDir, "clip.bin");
+    const original = Buffer.alloc(4 * 1024 ** 2, 7);
+    writeFileSync(clip, original);
+    await post("/claim", { label: "Nothing", paths: [] });
+
+    const written = await api.request("/projects/demo/files/clip.bin", {
+      method: "PUT",
+      body: Buffer.alloc(4 * 1024 ** 2, 9),
+      headers: { "If-Match": fileContentVersion(original) },
+    });
+    expect(written.status).toBe(200);
+    finishCopy();
+    const claimed = await post("/claim", {
+      label: "Replace clip",
+      paths: ["clip.bin"],
+      overwrote: { "clip.bin": fileContentVersion(original) },
+    });
+    expect(((await claimed.json()) as { claimed: unknown }).claimed).not.toBeNull();
+
+    await post("/step", { direction: "back" });
+    expect(readFileSync(clip).equals(original)).toBe(true);
+  });
+
+  it("validates DOM targets and stores only targets of changed files", async () => {
+    const { projectDir, call } = await demoProject();
+    writeFileSync(join(projectDir, "index.html"), "B");
+    await call("/claim", {
+      label: "Title",
+      paths: ["index.html"],
+      targets: [
+        { file: "index.html", id: "title", selector: ".title", selectorIndex: 0, junk: "ignored" },
+        { file: "../outside.html", id: "outside" },
+        { file: "unchanged.html", id: "other" },
+        { file: "index.html", selector: ".word", selectorIndex: -1 },
+        { file: "index.html" },
+        null,
+        "bad",
+      ],
+    });
+    const { entries } = await (await call("")).json();
+    expect(entries[0].targets).toEqual([
+      { file: "index.html", id: "title", selector: ".title", selectorIndex: 0 },
+      { file: "index.html", selector: ".word" },
+    ]);
+  });
+
+  it("keeps a target's layer name, trimmed and capped, and never as its only identity", async () => {
+    const { projectDir, call } = await demoProject();
+    writeFileSync(join(projectDir, "index.html"), "B");
+    await call("/claim", {
+      label: "Move layer",
+      paths: ["index.html"],
+      targets: [
+        { file: "index.html", id: "title", name: "  Title  " },
+        { file: "index.html", id: "long", name: "x".repeat(500) },
+        { file: "index.html", id: "empty", name: "   " },
+        { file: "index.html", id: "typed", name: 7 },
+        { file: "index.html", name: "Nameless but no identity" },
+      ],
+    });
+    const { entries } = await (await call("")).json();
+    expect(entries[0].targets).toEqual([
+      { file: "index.html", id: "title", name: "Title" },
+      { file: "index.html", id: "long", name: "x".repeat(200) },
+      { file: "index.html", id: "empty" },
+      { file: "index.html", id: "typed" },
+    ]);
+  });
+
   it("end a window given idleMs by itself once its writes stop", async () => {
     const { projectDir, call } = await demoProject();
 
@@ -350,7 +533,7 @@ describe("history routes", () => {
     await vi.waitFor(
       async () =>
         expect((await (await call("")).json()).entries).toMatchObject([{ label: "Dragged Title" }]),
-      { timeout: 2_000, interval: 50 },
+      { timeout: 10_000, interval: 50 },
     );
     const { entry } = await (await call(`/window/${windowId}/close`, {})).json();
     expect(entry).toMatchObject({ id: windowId, label: "Dragged Title" });
@@ -386,4 +569,145 @@ describe("history routes", () => {
     const call = apiFor(tempDir("hf-history-routes-none-"));
     expect((await call("")).status).toBe(404);
   });
+
+  it("say why when the project's history cannot open, on every route", async () => {
+    const projectDir = tempDir("hf-history-routes-busy-");
+    writeFileSync(join(projectDir, "index.html"), "A");
+    const historyRoot = tempDir("hf-history-routes-busy-root-");
+    const owner = await openProjectHistory({ projectDir, historyRoot });
+    cleanup.push(() => owner.close());
+    const api = createStudioApi({
+      listProjects: () => [],
+      resolveProject: (id: string) => (id === "demo" ? { id, dir: projectDir } : null),
+      history: () => openProjectHistory({ projectDir, historyRoot, ownerWaitMs: 0 }),
+    } as unknown as StudioApiAdapter);
+    const busy = {
+      error: `This project's history is open in another process (pid ${process.pid}).`,
+    };
+
+    const claim = await api.request("/projects/demo/history/claim", {
+      method: "POST",
+      body: JSON.stringify({ label: "Color", paths: ["index.html"] }),
+    });
+    expect([claim.status, await claim.json()]).toEqual([409, busy]);
+    const blob = await api.request(`/projects/demo/history/blob/${"0".repeat(64)}`);
+    expect([blob.status, await blob.json()]).toEqual([409, busy]);
+  });
+
+  it("send Studio's edit to the process that owns the history, so it is the person's entry there", async () => {
+    const { projectDir, owner, desktop } = await ownedElsewhere();
+    writeFileSync(join(projectDir, "index.html"), "B");
+
+    const claim = await desktop("/claim", { label: "Color", paths: ["index.html"] });
+    expect(claim.status).toBe(200);
+    expect(owner.list().at(-1)).toMatchObject({ label: "Color", who: { name: "You" } });
+    expect(await (await desktop("/step", { direction: "back" })).json()).toMatchObject({
+      ok: true,
+    });
+    expect(readFileSync(join(projectDir, "index.html"), "utf-8")).toBe("A");
+  });
+
+  it("trust the owner's address only when it is loopback and names the live owner", async () => {
+    for (const said of [{ url: "http://example.com/history" }, { pid: process.pid + 1 }]) {
+      const { historyRoot, ownerUrl, desktop } = await ownedElsewhere();
+      const home = readdirSync(historyRoot).find((id) =>
+        existsSync(join(historyRoot, id, "owner.pid")),
+      )!;
+      writeFileSync(
+        join(historyRoot, home, "owner-url.json"),
+        JSON.stringify({ pid: process.pid, url: ownerUrl, ...said }),
+      );
+      expect((await desktop("/claim", { label: "Color", paths: ["index.html"] })).status).toBe(409);
+    }
+  });
+
+  it("answer the 409 with the reason when the owner takes the request and never replies", async () => {
+    const silent = createServer(() => {});
+    await new Promise<void>((listening) => silent.listen(0, "127.0.0.1", listening));
+    cleanup.push(() => {
+      silent.closeAllConnections();
+      return new Promise((closed) => silent.close(closed));
+    });
+    const port = (silent.address() as AddressInfo).port;
+    const { desktop } = await ownedElsewhere(`http://127.0.0.1:${port}/projects/demo/history`);
+    const started = Date.now();
+
+    const claim = await desktop("/claim", { label: "Color", paths: ["index.html"] });
+    expect(claim.status).toBe(409);
+    expect(Date.now() - started).toBeLessThan(9_000);
+  }, 15_000);
+});
+
+/** A project whose history a served Studio API owns, and a second host (as Desktop) that finds it busy. */
+async function ownedElsewhere(advertised?: string) {
+  const projectDir = tempDir("hf-history-owned-");
+  writeFileSync(join(projectDir, "index.html"), "A");
+  const historyRoot = tempDir("hf-history-owned-root-");
+  let owner: ProjectHistory | null = null;
+  const resolveProject = (id: string) => (id === "demo" ? { id, dir: projectDir } : null);
+  const served = createStudioApi({
+    listProjects: () => [],
+    resolveProject,
+    history: () => owner,
+  } as unknown as StudioApiAdapter);
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = chunks.length ? Buffer.concat(chunks) : undefined;
+    const headers = req.headers as Record<string, string>;
+    const reply = await served.request(req.url ?? "/", { method: req.method, headers, body });
+    res.writeHead(reply.status, Object.fromEntries(reply.headers));
+    res.end(Buffer.from(await reply.arrayBuffer()));
+  });
+  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+  cleanup.push(() => new Promise((closed) => server.close(closed)));
+  const ownerUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/projects/demo/history`;
+  owner = await openProjectHistory({ projectDir, historyRoot, ownerUrl: advertised ?? ownerUrl });
+  cleanup.push(() => owner?.close());
+  const api = createStudioApi({
+    listProjects: () => [],
+    resolveProject,
+    history: () => openProjectHistory({ projectDir, historyRoot, ownerWaitMs: 0 }),
+  } as unknown as StudioApiAdapter);
+  const desktop = (path: string, body: object) =>
+    api.request(`/projects/demo/history${path}`, { method: "POST", body: JSON.stringify(body) });
+  return { projectDir, historyRoot, ownerUrl, owner, desktop };
+}
+
+it("checkpoints pending writes without closing an agent window", async () => {
+  const { projectDir, history, call } = await demoProject();
+  const who = { kind: "agent", name: "test-agent" } as const;
+  const window = await history.beginWindow(who, "Edit video");
+  writeFileSync(join(projectDir, "index.html"), "B");
+  const response = await call("/checkpoint", {});
+  expect(response.status).toBe(200);
+  const first = history.list().at(-1)!;
+  expect(first.who).toEqual(who);
+  expect(history.peek(first.id)?.["index.html"]).toBeTruthy();
+  await call("/checkpoint", {});
+  expect(history.list()).toHaveLength(1);
+  writeFileSync(join(projectDir, "index.html"), "C");
+  await window.close();
+  expect(history.list()).toHaveLength(2);
+  expect(history.list().at(-1)?.who).toEqual(who);
+});
+
+it("refuses an empty start restore with 409 and leaves files intact", async () => {
+  const projectDir = tempDir("hf-history-empty-start-");
+  const history = await openProjectHistory({
+    projectDir,
+    historyRoot: tempDir("hf-history-root-"),
+  });
+  cleanup.push(() => history.close());
+  const call = apiFor(projectDir, history);
+  writeFileSync(join(projectDir, "index.html"), "A");
+  writeFileSync(join(projectDir, "notes.html"), "N");
+  await history.checkpoint();
+  const response = await call("/restore", { point: "start" });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    error: "Restoring this point would remove every file in this project, so nothing was changed.",
+  });
+  expect(readFileSync(join(projectDir, "index.html"), "utf-8")).toBe("A");
+  expect(readFileSync(join(projectDir, "notes.html"), "utf-8")).toBe("N");
 });

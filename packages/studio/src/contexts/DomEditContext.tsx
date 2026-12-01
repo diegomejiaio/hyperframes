@@ -32,6 +32,7 @@ const SAVES_AN_EDIT = {
   handleDomTextCommit: true,
   handleDomTextCommitForSelection: true,
   handleDomRichTextCommit: true,
+  handleDomTextEditLost: false,
   handleDomTextFieldStyleCommit: true,
   handleDomAddTextField: true,
   handleDomRemoveTextField: true,
@@ -107,7 +108,9 @@ function trackEditCommits(actions: DomEditActionsValue): DomEditActionsValue {
   const tracked: Record<string, unknown> = { ...actions };
   for (const key of Object.keys(SAVES_AN_EDIT) as Array<keyof typeof SAVES_AN_EDIT>) {
     if (!SAVES_AN_EDIT[key]) continue;
-    tracked[key] = trackedStudioEdit(actions[key] as (...args: unknown[]) => unknown);
+    tracked[key] = trackedStudioEdit(actions[key] as (...args: unknown[]) => unknown, {
+      afterOlderSaves: true,
+    });
   }
   return tracked as unknown as DomEditActionsValue;
 }
@@ -190,6 +193,7 @@ export function DomEditProvider({
     handleDomTextCommit,
     handleDomTextCommitForSelection,
     handleDomRichTextCommit,
+    handleDomTextEditLost,
     handleDomTextFieldStyleCommit,
     handleDomAddTextField,
     handleDomRemoveTextField,
@@ -285,6 +289,7 @@ export function DomEditProvider({
       handleDomTextCommit,
       handleDomTextCommitForSelection,
       handleDomRichTextCommit,
+      handleDomTextEditLost,
       handleDomTextFieldStyleCommit,
       handleDomAddTextField,
       handleDomRemoveTextField,
@@ -363,6 +368,7 @@ export function DomEditProvider({
       handleDomTextCommit,
       handleDomTextCommitForSelection,
       handleDomRichTextCommit,
+      handleDomTextEditLost,
       handleDomTextFieldStyleCommit,
       handleDomAddTextField,
       handleDomRemoveTextField,

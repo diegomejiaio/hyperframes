@@ -12,13 +12,11 @@ type ProjectFileWriter = (path: string, content: string, expectedContent?: strin
 
 interface CutTarget {
   target: NonNullable<ReturnType<typeof buildPatchTarget>>;
-  originalId?: string;
   splitTime: number;
   elementStart: number;
   elementDuration: number;
   playbackStart?: number;
   playbackRate?: number;
-  isComposition?: boolean;
   track?: number;
 }
 
@@ -65,13 +63,11 @@ function buildCutTarget(
 ): CutTarget {
   return {
     target,
-    ...(element.domId ? { originalId: element.domId } : {}),
     splitTime: Math.max(0, toAuthoredStart(element, splitTime)),
     elementStart: toAuthoredStart(element, element.start),
     elementDuration: element.duration,
     ...(element.playbackStart != null ? { playbackStart: element.playbackStart } : {}),
     ...(element.playbackRate != null ? { playbackRate: element.playbackRate } : {}),
-    ...(element.kind === "composition" ? { isComposition: true } : {}),
     // Pin both halves to the current track: unstamped, the runtime's positional
     // fallback (parseAuthoredTrack) renumbers the new sibling onto a new row.
     track: resolveElementTrack(element),

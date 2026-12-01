@@ -5,10 +5,10 @@
 // parser cases to catch drift in accepted .cube files before freezing them.
 
 import { readFileSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMainModule } from "./main-module.mjs";
+import { terminalText } from "./terminal-text.mjs";
 
-export const DEFAULT_MAX_CUBE_LUT_SIZE = 64;
+export const DEFAULT_MAX_CUBE_LUT_SIZE = 65;
 
 const DEFAULT_DOMAIN_MIN = [0, 0, 0];
 const DEFAULT_DOMAIN_MAX = [1, 1, 1];
@@ -187,12 +187,12 @@ function main(argv) {
   }
   const result = validateCubeFile(file);
   if (!result.ok) {
-    console.error(`error: ${result.error}`);
+    console.error(terminalText(`error: ${result.error}`));
     process.exit(1);
   }
   console.log(`ok: LUT_3D_SIZE ${result.size}`);
 }
 
-if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main(process.argv);
 }

@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
+import { isMacPlatform } from "@hyperframes/core/key-combo";
 import { useDialogBehavior } from "../ui/useDialogBehavior";
 
 export function PromptPreviewModal({
@@ -55,7 +56,7 @@ export function PromptPreviewModal({
         ref={containerRef}
         role="dialog"
         aria-modal="true"
-        aria-label={`Ask agent — ${title}`}
+        aria-label={`Ask agent: ${title}`}
         tabIndex={-1}
         className="w-[560px] max-h-[80vh] flex flex-col rounded-2xl border border-neutral-800 bg-neutral-950 shadow-2xl outline-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -91,6 +92,7 @@ export function PromptPreviewModal({
           </p>
           <textarea
             ref={textareaRef}
+            aria-label="Prompt"
             value={value}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={(e) => {
@@ -101,7 +103,7 @@ export function PromptPreviewModal({
         </div>
         <div className="flex items-center justify-between px-5 py-3 border-t border-neutral-800/60">
           <span className="text-[11px] text-neutral-600">
-            {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"}+Enter to copy
+            {isMacPlatform() ? "⌘" : "Ctrl"}+Enter to copy
           </span>
           <button
             className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-colors active:scale-[0.97] ${

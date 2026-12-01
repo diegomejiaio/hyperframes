@@ -1,5 +1,6 @@
 import { StudioFileConflictError, type StudioSaveDrainResult } from "./studioSaveDiagnostics";
-import { isTypingTarget } from "./typingTarget";
+import { isTypingTarget } from "@hyperframes/core/typing-target";
+import { frameFactsChanged } from "../player/lib/frameFacts";
 
 const STUDIO_FLUSH_PENDING_EDITS_EVENT = "hf-studio-flush-pending-edits";
 
@@ -33,7 +34,22 @@ let historyClaims: () => number = () => 0;
 export function setStudioPendingEditClaimClock(read: (() => number) | null): void {
   historyClaims = read ?? (() => 0);
 }
+
+let allSettled: (() => void) | null = null;
+
+export function setStudioPendingEditsSettled(run: (() => void) | null): void {
+  allSettled = run;
+}
 const NOT_SAVED = () => Promise.resolve(false);
+let cancelWaitingPress: (() => boolean) | null = null;
+
+export function setStudioWaitingPressCancel(cancel: (() => boolean) | null): void {
+  cancelWaitingPress = cancel;
+}
+
+export function cancelNewestStudioWaitingPress(): boolean {
+  return cancelWaitingPress?.() ?? false;
+}
 let adopting: StudioEditInFlight | null = null;
 
 export function adoptingStudioPendingEdit(): StudioEditInFlight | null {
@@ -66,8 +82,30 @@ export function hasStudioPendingEdits(): boolean {
   return pendingEdits.size > 0 || focusedField() !== null;
 }
 
+const shownRestores = new Set<Promise<void>>();
+
+export function beginStudioShownRestore(): () => void {
+  let end = () => {};
+  const landed = new Promise<void>((resolve) => (end = resolve));
+  shownRestores.add(landed);
+  markEditsSavingOnPage();
+  void landed.then(() => {
+    shownRestores.delete(landed);
+    markEditsSavingOnPage();
+  });
+  return end;
+}
+
 export function isStudioEditSaving(): boolean {
-  return pendingEdits.size > 0;
+  return pendingEdits.size > 0 || shownRestores.size > 0;
+}
+
+function markEditsSavingOnPage(): void {
+  frameFactsChanged("save");
+  globalThis.document?.documentElement.toggleAttribute(
+    "data-studio-edits-saving",
+    isStudioEditSaving(),
+  );
 }
 
 export function afterStudioPendingEdits(run: () => void): () => void {
@@ -75,7 +113,7 @@ export function afterStudioPendingEdits(run: () => void): () => void {
   const check = () => {
     if (!waiting) return;
     if (isStudioEditSaving()) {
-      void Promise.allSettled([...pendingEdits.keys()]).then(check);
+      void Promise.allSettled([...pendingEdits.keys(), ...shownRestores]).then(check);
       return;
     }
     waiting = false;
@@ -100,17 +138,44 @@ export function trackStudioPendingEdit(
     showAgain: null,
     claimsAtBegin: historyClaims(),
   });
-  promise.then(
-    () => pendingEdits.delete(promise),
-    () => pendingEdits.delete(promise),
-  );
+  markEditsSavingOnPage();
+  const done = () => {
+    pendingEdits.delete(promise);
+    markEditsSavingOnPage();
+    if (!pendingEdits.size) allSettled?.();
+  };
+  promise.then(done, done);
   return promise;
+}
+
+let flushedSavesStillWriting: Promise<unknown> | null = null;
+
+function commitOlderDebouncedEdits(): void {
+  if (typeof window === "undefined" || adopting) return;
+  const detail: StudioFlushPendingEditsDetail = { promises: [] };
+  window.dispatchEvent(
+    new CustomEvent<StudioFlushPendingEditsDetail>(STUDIO_FLUSH_PENDING_EDITS_EVENT, { detail }),
+  );
+  if (!detail.promises.length) return;
+  const saves = Promise.allSettled([flushedSavesStillWriting, ...detail.promises]);
+  flushedSavesStillWriting = saves;
+  void saves.then(() => {
+    if (flushedSavesStillWriting === saves) flushedSavesStillWriting = null;
+  });
+}
+
+function afterOlderSaves<T>(run: () => T): Promise<T> | null {
+  return flushedSavesStillWriting && flushedSavesStillWriting.then(run);
 }
 
 export function trackedStudioEdit<Args extends unknown[], R>(
   edit: (...args: Args) => R,
+  { afterOlderSaves: waits = false } = {},
 ): (...args: Args) => R {
   return (...args) => {
+    commitOlderDebouncedEdits();
+    const deferred = waits && !adopting ? afterOlderSaves(() => edit(...args)) : null;
+    if (deferred) return trackStudioPendingEdit(deferred) as R;
     const result = edit(...args);
     if (result instanceof Promise) trackStudioPendingEdit(result);
     return result;
@@ -118,6 +183,7 @@ export function trackedStudioEdit<Args extends unknown[], R>(
 }
 
 export function beginStudioPendingEdit(revert: StudioEditRevert | null) {
+  commitOlderDebouncedEdits();
   let settle!: (saved?: Promise<unknown>) => void;
   const promise = trackStudioPendingEdit(new Promise<unknown>((resolve) => (settle = resolve)))!;
   const entry = pendingEdits.get(promise)!;
@@ -157,7 +223,8 @@ export function beginStudioPendingEdit(revert: StudioEditRevert | null) {
     // Only what `start` registers synchronously is adopted; a later write joins only through `within`.
     adopt<T>(start: () => T): T {
       try {
-        const committed = inFlight.within(start);
+        const deferred = afterOlderSaves(() => inFlight.within(start));
+        const committed = (deferred ?? inFlight.within(start)) as T;
         landed = Promise.resolve(committed).then(
           () => true,
           () => saved,
@@ -195,6 +262,13 @@ export function revertNewestStudioPendingEdit(): (() => void) | null {
   return paintBackNewestStudioPendingEdit()?.showAgain ?? null;
 }
 
+const openEdits = new Set<() => unknown>();
+
+export function settleOnDrain(settle: () => unknown): () => void {
+  openEdits.add(settle);
+  return () => openEdits.delete(settle);
+}
+
 export async function flushStudioPendingEdits({
   onlyCurrent = false,
 } = {}): Promise<StudioPendingEditsDrainResult> {
@@ -205,6 +279,7 @@ export async function flushStudioPendingEdits({
     await Promise.resolve();
     await waitForPostBlurEffects();
   }
+  for (const settle of [...openEdits]) trackStudioPendingEdit(settle());
   const detail: StudioFlushPendingEditsDetail = { promises: [] };
   window.dispatchEvent(
     new CustomEvent<StudioFlushPendingEditsDetail>(STUDIO_FLUSH_PENDING_EDITS_EVENT, { detail }),

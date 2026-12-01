@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GsapAnimation } from "@hyperframes/core/gsap-parser";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import { usePlayerStore } from "../player/store/playerStore";
@@ -11,6 +11,13 @@ import { commitSizeAtPlayhead, tryGsapResizeIntercept } from "./gsapResizeInterc
 import { liveTween, previewWith, tween } from "./gsapParsedTween.test-helpers";
 
 vi.mock("../utils/studioTelemetry", () => ({ trackStudioEvent: vi.fn() }));
+vi.mock("../player/lib/previewElements", async (original) => ({
+  ...(await original<object>()),
+  previewGestureStart: async () => ({
+    elements: [{ layout: { width: 260, height: 160 }, move: null, gsap: null }],
+    snap: [],
+  }),
+}));
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -182,6 +189,7 @@ it("reuses the ownership parse instead of fetching a resolved size group twice",
   await expect(
     tryGsapResizeIntercept(
       selection,
+      // fallow-ignore-next-line code-duplication
       { width: 344, height: 344 },
       [],
       null,
@@ -302,7 +310,7 @@ async function runResize(
     commitMutation as never,
     async () => [keyframedScaleFixture()],
   );
-  expect(handled).toMatchObject({ status: "persisted" });
+  expect(handled).toMatchObject({ status: "persisted", savedAsScale: true });
   return committed;
 }
 
@@ -454,10 +462,31 @@ it("does not mix the scale shorthand into a tween that speaks longhands", async 
  * The fixture models the geometry the browser reported: a 630x252 element
  * dragged from x=432 to x=587 with its box drafted down to 320x128, dropped at
  * a committed scale of 0.837. Scaling about the centre puts it back on the drop
- * point at its pre-gesture position, so the correct persisted correction is
- * NONE.
+ * point at its pre-gesture position, so the persisted correction is only the
+ * drop's sub-pixel offset.
  */
-it("does not move a statically positioned element when a scale resize lands", async () => {
+it.each([
+  {
+    name: "does not move a statically positioned element when a scale resize lands",
+    shift: { x: 0, y: 0 },
+  },
+  {
+    name: "puts a statically positioned element on a sub-pixel drop point",
+    shift: { x: 0.3, y: -0.2 },
+    writes: true,
+  },
+  {
+    name: "leaves a static position alone when the drop is off by less than the file's precision",
+    shift: { x: 0.0003, y: 0 },
+    writes: false,
+  },
+  {
+    name: "leaves an animated position alone for a sub-pixel drop point",
+    shift: { x: 0.3, y: -0.2 },
+    animated: true,
+    writes: false,
+  },
+])("$name", async ({ shift, animated, writes }) => {
   document.body.innerHTML = "";
   const el = document.createElement("div");
   el.id = "clip";
@@ -475,7 +504,7 @@ it("does not move a statically positioned element when a scale resize lands", as
   el.style.height = "128px";
   document.body.append(el);
 
-  const pos = { x: 587, y: 235 };
+  const pos = { x: 587 + shift.x, y: 235 + shift.y };
   const scale = { x: 1.648, y: 1.648 };
   const [LEFT, TOP] = [120, 520];
   el.getBoundingClientRect = () => {
@@ -516,6 +545,15 @@ it("does not move a statically positioned element when a scale resize lands", as
     duration: 0,
     global: true,
   } as unknown as GsapAnimation;
+  const positionTween = {
+    ...positionHold,
+    id: "#clip-to-0-position",
+    method: "to",
+    properties: { x: 500 },
+    duration: 4,
+    global: false,
+  } as unknown as GsapAnimation;
+  const position = animated ? positionTween : positionHold;
   const selection = { id: "clip", selector: "#clip", element: el } as DomEditSelection;
   usePlayerStore.setState({ currentTime: 0.5 });
   const commitMutation = vi.fn();
@@ -523,22 +561,27 @@ it("does not move a statically positioned element when a scale resize lands", as
   await tryGsapResizeIntercept(
     selection,
     { width: 320, height: 128 },
-    [keyframedScaleFixture(), positionHold],
+    [keyframedScaleFixture(), position],
     iframe,
     commitMutation,
-    async () => [keyframedScaleFixture(), positionHold],
+    async () => [keyframedScaleFixture(), position],
   );
 
   const positionWrites = commitMutation.mock.calls
     .map((call) => call[1] as { properties?: Record<string, number> })
     .filter((mutation) => mutation.properties?.x != null || mutation.properties?.y != null);
-  // Either it left the position alone, or it rewrote the same value.
+  // No position write, or one that moves the hold by exactly the drop's sub-pixel offset.
+  if (writes === false) expect(positionWrites).toEqual([]);
+  if (writes) expect(positionWrites.length).toBeGreaterThan(0);
   for (const write of positionWrites) {
-    expect(write.properties?.x).toBe(432);
-    expect(write.properties?.y).toBe(173);
+    expect(write.properties?.x).toBeCloseTo(432 + shift.x, 3);
+    expect(write.properties?.y).toBeCloseTo(173 + shift.y, 3);
   }
-  // And the live element ends on the drop point, not a drag away from it.
-  expect(el.getBoundingClientRect().x).toBeCloseTo(603.3, 0);
+  // And the live box is centred where it was dropped (left 120 + 587 + 160, top 520 + 235 + 64).
+  const landed = animated ? { x: 0, y: 0 } : shift;
+  const box = el.getBoundingClientRect();
+  expect(box.x + box.width / 2).toBeCloseTo(867 + landed.x, 3);
+  expect(box.y + box.height / 2).toBeCloseTo(819 + landed.y, 3);
 });
 
 function titleSelection(): DomEditSelection {
@@ -571,6 +614,76 @@ it("hands the size to the element's CSS when its only tween is a fade", async ()
 
   expect(handled).toEqual({ status: "element-size" });
   expect(commitMutation).not.toHaveBeenCalled();
+});
+
+describe("the first resize of a keyframed element under auto-record", () => {
+  const positionKeys = {
+    id: "#title-to-1-position",
+    targetSelector: "#title",
+    propertyGroup: "position",
+    method: "to",
+    properties: {},
+    keyframes: { keyframes: [{ percentage: 0, properties: { x: 300, y: 200 } }] },
+    position: 1,
+    resolvedStart: 1,
+    duration: 3,
+  } as unknown as GsapAnimation;
+
+  it("writes a size key at the playhead in one mutation and hands the draft size to GSAP", async () => {
+    usePlayerStore.setState({ currentTime: 2 });
+    const commitMutation = vi.fn();
+    const selection = titleSelection();
+    selection.element.setAttribute("data-hf-studio-box-size", "true");
+
+    // fallow-ignore-next-line code-duplication
+    const handled = await tryGsapResizeIntercept(
+      selection,
+      { width: 424.2, height: 237 },
+      [positionKeys],
+      null,
+      commitMutation,
+    );
+
+    expect(handled).toEqual({ status: "persisted" });
+    expect(commitMutation.mock.calls.map((call) => call[1])).toEqual([
+      {
+        type: "add-with-keyframes",
+        targetSelector: "#title",
+        position: 2,
+        duration: 1,
+        keyframes: [{ percentage: 0, properties: { width: 424, height: 237 } }],
+      },
+    ]);
+    expect(selection.element.hasAttribute("data-hf-studio-box-size")).toBe(false);
+  });
+
+  const fadeKeys = {
+    ...positionKeys,
+    id: "#title-to-1-visual",
+    propertyGroup: "visual",
+    keyframes: { keyframes: [{ percentage: 0, properties: { opacity: 0 } }] },
+  } as unknown as GsapAnimation;
+
+  it.each([
+    ["with auto-record off", positionKeys, false],
+    ["on an element whose only keyframes fade it", fadeKeys, true],
+  ])("hands the size to CSS %s", async (_, keyed, autoKeyframeEnabled) => {
+    usePlayerStore.setState({ autoKeyframeEnabled });
+    const commitMutation = vi.fn();
+    try {
+      const handled = await tryGsapResizeIntercept(
+        titleSelection(),
+        { width: 424, height: 237 },
+        [keyed],
+        null,
+        commitMutation,
+      );
+      expect(handled).toEqual({ status: "element-size" });
+      expect(commitMutation).not.toHaveBeenCalled();
+    } finally {
+      usePlayerStore.setState({ autoKeyframeEnabled: true });
+    }
+  });
 });
 
 it.each([
@@ -637,4 +750,97 @@ it.each([
   if (count) expect(trackStudioEvent).toHaveBeenCalledWith("keyframe", { action: "add" });
   el.remove();
   document.querySelector("#__hf_color_grading_clip")?.remove();
+});
+
+// fails without the fix: a width/height tween resized as a whole reported its size as saved as scale.
+describe("a resize with auto-keyframe off nudges the whole tween", () => {
+  afterEach(() => usePlayerStore.setState({ autoKeyframeEnabled: true }));
+
+  it("of a width/height tween, and says it saved the size as width and height", async () => {
+    usePlayerStore.setState({ autoKeyframeEnabled: false, currentTime: 1 });
+    const selection = titleSelection();
+    selection.element.setAttribute("data-hf-studio-original-box-width", "260");
+    selection.element.setAttribute("data-hf-studio-original-box-height", "160");
+    const grow = tween({
+      id: "#title-to-0-size",
+      targetSelector: "#title",
+      propertyGroup: "size",
+      method: "to",
+      properties: { width: 320, height: 200 },
+      resolvedStart: 0,
+      duration: 2,
+      ease: "none",
+    });
+    const commitMutation = vi.fn();
+
+    const outcome = await tryGsapResizeIntercept(
+      selection,
+      { width: 300, height: 180 },
+      [grow],
+      null,
+      commitMutation,
+      async () => [grow],
+    );
+
+    expect(outcome.status).toBe("persisted");
+    expect(outcome).not.toHaveProperty("savedAsScale");
+    expect(commitMutation).toHaveBeenCalled();
+  });
+
+  it("of a scale tween, and says it saved the size as scale", async () => {
+    usePlayerStore.setState({ autoKeyframeEnabled: false, currentTime: 0.5 });
+    const el = makeGradedElement();
+    const iframe = fakeIframe(el, { scale: 1, scaleX: 1, scaleY: 1, opacity: 0, rotation: 0 });
+
+    const outcome = await tryGsapResizeIntercept(
+      { id: "clip", selector: "#clip", element: el } as DomEditSelection,
+      { width: 800, height: 450 },
+      [scaleFromTween()],
+      iframe,
+      vi.fn(),
+      async () => [keyframedScaleFixture()],
+    );
+
+    expect(outcome).toMatchObject({ status: "persisted", savedAsScale: true });
+  });
+});
+
+it.each([
+  ["the draft marked the element", false],
+  ["the element is a sealed frame's stand-in, given the box its resize started from", true],
+])("a size written at the playhead backfills the box's other side when %s", async (_, sealed) => {
+  const selection = titleSelection();
+  const el = selection.element;
+  if (!sealed) {
+    el.setAttribute("data-hf-studio-original-width", "260");
+    el.setAttribute("data-hf-studio-original-height", "160");
+  }
+  const slide = tween({
+    id: "#title-to-0",
+    targetSelector: "#title",
+    propertyGroup: undefined,
+    method: "to",
+    properties: { width: 320 },
+    resolvedStart: 0,
+    duration: 2,
+    ease: "none",
+  });
+  usePlayerStore.setState({ currentTime: 1 });
+  const commitMutation = vi.fn();
+  const live = liveTween(el, { start: 0, duration: 2, vars: slide.properties });
+
+  const outcome = await commitSizeAtPlayhead(
+    selection,
+    slide,
+    { width: 300, height: 200 },
+    previewWith(el, [live]),
+    undefined,
+    { commitMutation, ...(sealed && { startBox: { width: 260, height: 160 } }) },
+  );
+
+  expect(outcome.status).toBe("persisted");
+  const keyframes = commitMutation.mock.calls[0]![1].keyframes;
+  expect(
+    keyframes.map((kf: { properties: Record<string, number> }) => kf.properties.height),
+  ).toEqual(keyframes.map((kf: { percentage: number }) => (kf.percentage === 50 ? 200 : 160)));
 });

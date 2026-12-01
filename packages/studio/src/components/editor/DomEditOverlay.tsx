@@ -5,23 +5,27 @@ import { type DomEditSelection } from "./domEditing";
 import type { PreviewMouseDownOptions } from "../../hooks/usePreviewInteraction";
 import { useMarqueeGestures } from "./marqueeCommit";
 import { MarqueeOverlay } from "./MarqueeOverlay";
+import type { MarqueeSelectionMode } from "../../utils/marqueeGeometry";
 import { resolveDomEditGroupOverlayRect } from "./domEditOverlayGeometry";
 import { useZOrderCrossedFlash, ZOrderCrossedFlash } from "./useZOrderCrossedFlash";
 import { useCanvasContextMenuState } from "./useCanvasContextMenuState";
 import {
   type BlockedMoveState,
+  type WaitingPressState,
   type DomEditGroupPathOffsetCommit,
   type FocusableDomEditOverlay,
   type MoveCommitOptions,
   type GestureState,
   type GroupGestureState,
   focusDomEditOverlayElement,
+  pressStillHeld,
   resolveShiftClickCandidate,
 } from "./domEditOverlayGestures";
 import { useDomEditOverlayRects } from "./useDomEditOverlayRects";
 import { ChildRectOutlines, OffCanvasIndicators } from "./OffCanvasIndicators";
 import { createDomEditOverlayGestureHandlers } from "./useDomEditOverlayGestures";
 import { useDomEditNudge } from "./useDomEditNudge";
+import { useSealedCanvasKeys, type CanvasDeleteHandler } from "./useSealedCanvasKeys";
 import { SnapGuideOverlay, type SnapGuidesState } from "./SnapGuideOverlay";
 import type { GestureRecordingState } from "./GestureRecordControl";
 import { DomEditGroupChrome, DomEditSelectionChrome } from "./DomEditSelectionChrome";
@@ -32,12 +36,16 @@ import { useDomEditCompositionRect } from "./useDomEditCompositionRect";
 import { CanvasContextMenu } from "./CanvasContextMenu";
 import { useInlineTextEditing } from "./useInlineTextEditing";
 import { usePreviewReadOnly } from "./previewReadOnlyContext";
-import { useMountEffect } from "../../hooks/useMountEffect";
-import { countStudioManualEditSave as counted } from "./manualEditsDom";
+import { useHeldGestureCancel } from "./useHeldGestureCancel";
+import { useGestureStartReadAhead } from "./gestureStartReadAhead";
+import { countStudioManualEditSave as counted } from "./manualEditGesture";
 import type { ZOrderAction, ZOrderPatch } from "./canvasContextMenuZOrder";
 import { getPreviewTargetFromPointer } from "../../utils/studioPreviewHelpers";
+import { pointerMayHitElement } from "./previewSelection";
 import { logSelect } from "../../utils/selectDebug";
 import { useOffCanvasIndicators } from "./useOffCanvasIndicators";
+import { DomEditGestureReadout } from "./DomEditGestureReadout";
+import { usePlayerStore } from "../../player/store/playerStore";
 
 // Re-exports for external consumers — preserving existing import paths.
 export {
@@ -60,7 +68,7 @@ export interface DomEditOverlayProps {
   hoverSelection: DomEditSelection | null;
   allowCanvasMovement?: boolean;
   allowBodyDrag?: boolean;
-  /** "host": no hover, marquee, box re-select, or body drag if allowBodyDrag is false; Enter still opens text. */
+  /** "host": no marquee, box re-select, or body drag if allowBodyDrag is false; Enter still opens text. */
   canvasInput?: "overlay" | "host";
   onTextEditingChange?: (editing: boolean) => void;
   /** A click on a single selection's box, in either mode; the event may be the pointerup. */
@@ -102,14 +110,10 @@ export interface DomEditOverlayProps {
   onToggleRecording?: () => void;
   onMarqueeSelect?: (
     selections: DomEditSelection[],
-    additive: boolean,
+    mode: MarqueeSelectionMode,
   ) => DomSelectionResult | void;
-  /**
-   * Delete the selected canvas element.
-   * Wire to handleDomEditElementDelete from useDomEditActionsContext —
-   * same handler the Delete/Backspace hotkey uses.
-   */
-  onDeleteSelection?: (selection: DomEditSelection) => void;
+  /** Delete the selected canvas element (handleDomEditElementDelete). */
+  onDeleteSelection?: CanvasDeleteHandler;
   /**
    * Called with the resolved z-order patch list and the menu action that
    * produced it (feeds the undo coalesce key). The patch list is tie-aware and
@@ -156,9 +160,11 @@ export const DomEditOverlay = memo(function DomEditOverlay({
 }: DomEditOverlayProps) {
   const readOnly = usePreviewReadOnly();
   const hostInput = canvasInput === "host";
+  const previewFailed = usePlayerStore((state) => state.previewFailed);
   const bodyDrag = allowBodyDrag || !hostInput;
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
+  const handlesRef = useRef<HTMLDivElement | null>(null);
   const onMarqueeSelectRef = useRef(onMarqueeSelect);
   onMarqueeSelectRef.current = onMarqueeSelect;
 
@@ -166,6 +172,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
   const gestureRef = useRef<GestureState | null>(null);
   const groupGestureRef = useRef<GroupGestureState | null>(null);
   const blockedMoveRef = useRef<BlockedMoveState | null>(null);
+  const waitingPressRef = useRef<WaitingPressState | null>(null);
   const suppressNextBoxClickRef = useRef(false);
   const snapGuidesRef = useRef<SnapGuidesState | null>(null);
   const rafPausedRef = useRef(false);
@@ -272,10 +279,12 @@ export const DomEditOverlay = memo(function DomEditOverlay({
     activeCompositionPath,
   });
 
-  const gestures = createDomEditOverlayGestureHandlers({
+  const gestureOptions = {
+    activeCompositionPathRef,
     overlayRef,
     iframeRef,
     boxRef,
+    handlesRef,
     selectionRef,
     hoverSelectionRef,
     overlayRectRef,
@@ -283,6 +292,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
     gestureRef,
     groupGestureRef,
     blockedMoveRef,
+    waitingPressRef,
     rafPausedRef,
     suppressNextBoxClickRef,
     setOverlayRect,
@@ -296,39 +306,42 @@ export const DomEditOverlay = memo(function DomEditOverlay({
     onCanvasPointerMoveRef,
     onCanvasMouseDown,
     snapGuidesRef,
-  });
+  };
+  const gestures = createDomEditOverlayGestureHandlers(gestureOptions);
+  useGestureStartReadAhead(gestureOptions);
 
   useEffect(() => {
-    if (readOnly) gestures.clearPointerState(selectionRef);
+    if (readOnly) gestures.clearPointerState(selectionRef, true);
   }, [gestures, readOnly, selectionRef]);
   // A gesture that loses its pointer, the window or the overlay is cancelled, so its mark goes too.
-  const cancelGestureRef = useRef(() => {});
-  cancelGestureRef.current = () => gestures.clearPointerState(selectionRef);
-  useMountEffect(() => {
-    const cancel = () => cancelGestureRef.current();
-    window.addEventListener("blur", cancel);
-    return () => {
-      window.removeEventListener("blur", cancel);
-      cancel();
-    };
-  });
+  const cancelGestureRef = useRef((_dropQueued?: boolean) => {});
+  cancelGestureRef.current = (dropQueued) => gestures.clearPointerState(selectionRef, dropQueued);
+  const holdsPress = () =>
+    Boolean(gestureRef.current || groupGestureRef.current) ||
+    pressStillHeld(waitingPressRef.current);
+  useHeldGestureCancel(cancelGestureRef, holdsPress, suppressNextBoxClickRef);
 
-  // Arrow-key nudge (1px, Shift = 10px) — commits through the same
-  // path-offset callbacks as a drag, one undo entry per key burst.
-  const { flushNudge } = useDomEditNudge({
+  // Arrow-key nudge (1px, Shift = 10px) and in-frame sealed canvas keys.
+  const onNudgeSavingChangeRef = useRef<((saving: boolean) => void) | undefined>(undefined);
+  const { flushNudge, applyRuntimeNudge } = useDomEditNudge({
+    ...gestureOptions,
     selection,
     groupSelections,
     allowCanvasMovement: allowCanvasMovement && !readOnly,
-    selectionRef,
-    overlayRectRef,
-    groupOverlayItemsRef,
-    gestureRef,
-    groupGestureRef,
-    blockedMoveRef,
-    onBlockedMoveRef,
-    onManualDragStartRef,
-    onPathOffsetCommitRef,
-    onGroupPathOffsetCommitRef,
+    onNudgeSavingChangeRef,
+  });
+  useSealedCanvasKeys({
+    iframeRef,
+    overlayRef,
+    selection,
+    groupSelections,
+    allowCanvasMovement,
+    readOnly,
+    inlineTextEditing: inlineText.editing,
+    holdsPress,
+    onDeleteSelection,
+    applyRuntimeNudge,
+    onNudgeSavingChangeRef,
   });
 
   const marquee = useMarqueeGestures({
@@ -337,6 +350,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
     activeCompositionPathRef,
     onMarqueeSelectRef,
     selectionRef,
+    groupSelectionsRef,
     gestures,
   });
 
@@ -375,12 +389,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
       const candidate = resolveShiftClickCandidate({
         cached: hoverSelectionRef.current,
         elementAtPoint: shiftIframe
-          ? getPreviewTargetFromPointer(
-              shiftIframe,
-              event.clientX,
-              event.clientY,
-              activeCompositionPathRef.current,
-            )
+          ? getPreviewTargetFromPointer(shiftIframe, event.clientX, event.clientY)
           : null,
       });
       // Not confident: fall through untouched — no preventDefault, no suppression —
@@ -414,15 +423,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
     // Confirm emptiness with a fresh SYNCHRONOUS hit-test before committing.
     if (!hoverSelectionRef.current && onMarqueeSelectRef.current && compRect.width > 0) {
       const iframe = iframeRef.current;
-      const freshTarget = iframe
-        ? getPreviewTargetFromPointer(
-            iframe,
-            event.clientX,
-            event.clientY,
-            activeCompositionPathRef.current,
-          )
-        : null;
-      if (freshTarget) return;
+      if (iframe && pointerMayHitElement(iframe, event.clientX, event.clientY)) return;
       if (overlayRef.current) {
         // Anywhere empty on the overlay starts one, not just inside the frame.
         // An element dragged past the edge sits OUT there in the grey, and a
@@ -467,6 +468,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
       className={`absolute inset-0 z-10 outline-hidden ${
         inlineText.editing || hostInput ? "pointer-events-none" : "pointer-events-auto"
       }`}
+      inert={previewFailed}
       data-editing-text={inlineText.editing ? "true" : undefined}
       tabIndex={-1}
       aria-label="Composition canvas"
@@ -493,10 +495,10 @@ export const DomEditOverlay = memo(function DomEditOverlay({
       onPointerLeave={() => onCanvasPointerLeaveRef.current()}
       onPointerUp={marquee.onPointerUp}
       onPointerCancel={marquee.onPointerCancel}
-      onLostPointerCapture={() => cancelGestureRef.current()}
+      onLostPointerCapture={gestures.onLostPointerCapture}
       onContextMenu={hostInput ? undefined : handleContextMenu}
     >
-      {!hostInput && hoverSelection && hoverRect && compRect.width > 0 && (
+      {hoverSelection && hoverRect && compRect.width > 0 && (
         <div
           aria-hidden="true"
           data-dom-edit-hover-box="true"
@@ -527,6 +529,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
           allowBodyDrag={bodyDrag}
           cropOutlineInsetPx={cropOutlineInsetPx ?? undefined}
           boxRef={boxRef}
+          handlesRef={handlesRef}
           boxChromeClass={boxChromeClass}
           boxClipPath={boxClipPath}
           selectionKey={selectionKey}
@@ -536,6 +539,11 @@ export const DomEditOverlay = memo(function DomEditOverlay({
           onBoxClick={handleBoxClick}
         />
       )}
+      <DomEditGestureReadout
+        gestureRef={gestureRef}
+        overlayRef={overlayRef}
+        iframeRef={iframeRef}
+      />
       <ChildRectOutlines rects={compRect.width > 0 ? childRects : []} />
       {/* Mounted here rather than with the selection chrome: the chrome does
           not render for every selection, and the toolbar belongs to the
@@ -549,6 +557,7 @@ export const DomEditOverlay = memo(function DomEditOverlay({
         groupSelections={groupSelections}
         activeCompositionPathRef={activeCompositionPathRef}
         onSelectionChangeRef={onSelectionChangeRef}
+        iframeRef={iframeRef}
       />
       <MarqueeOverlay candidateRects={marquee.candidateRects} marqueeRect={marquee.marqueeRect} />
       {contextMenu && (

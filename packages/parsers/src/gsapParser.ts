@@ -22,6 +22,12 @@ import {
   safeJsKey as safeKey,
   resolveConversionProps,
   mergePercentageKeyframes,
+  distributeArrayKeyframes,
+  authorsKeyframes,
+  plainPercentKey,
+  scriptJson,
+  tweenMethodCode,
+  assertMotionPathNumbers,
 } from "./gsapSerialize";
 
 export type {
@@ -54,7 +60,8 @@ import {
   classifyTweenPropertyGroup,
   GSAP_DEFAULT_DURATION,
   isXYPositionWrite,
-  positionHoldForAnimation,
+  holdScope,
+  keyframeHoldForAnimation,
 } from "./gsapConstants";
 import type { PropertyGroupName } from "./gsapConstants";
 import { BUILTIN_VAR_KEYS, DROPPED_VAR_KEYS, EXTRAS_KEYS, isTweenConfigKey } from "./gsapConstants";
@@ -919,22 +926,9 @@ function parseSimpleArrayKeyframes(node: AstNode, scope: ScopeBindings): GsapKey
     }
   }
 
-  // Zip arrays into percentage keyframes (evenly spaced).
-  const maxLen = Math.max(...[...arrayProps.values()].map((a) => a.length), 0);
-  const keyframes: GsapPercentageKeyframe[] = [];
-
-  for (let i = 0; i < maxLen; i++) {
-    const percentage = maxLen > 1 ? Math.round((i / (maxLen - 1)) * 100) : 0;
-    const properties: Record<string, number | string> = {};
-    for (const [key, values] of arrayProps) {
-      if (i < values.length) properties[key] = values[i]!;
-    }
-    keyframes.push({ percentage, properties });
-  }
-
   return {
     format: "simple-array",
-    keyframes,
+    keyframes: distributeArrayKeyframes(arrayProps),
     ...(ease ? { ease } : {}),
     ...(easeEach ? { easeEach } : {}),
   };
@@ -1070,11 +1064,6 @@ function tweenCallToAnimation(
     if (typeof val === "number" || typeof val === "string") {
       properties[key] = val;
     }
-  }
-
-  // Apply tween-level easeEach to keyframes data.
-  if (keyframesData && typeof vars.easeEach === "string") {
-    keyframesData.easeEach = vars.easeEach as string;
   }
 
   // When motionPath is present, reconstruct x/y as keyframe waypoints.
@@ -1493,7 +1482,7 @@ function insertAfterAnchor(parsed: ParsedGsapAst, newStatement: AstNode): void {
 
 /** Build the source for a single `tl.method(selector, vars, position)` call. */
 function buildTweenStatementCode(timelineVar: string, anim: Omit<GsapAnimation, "id">): string {
-  const selector = JSON.stringify(anim.targetSelector);
+  const selector = scriptJson(anim.targetSelector);
   const props: Record<string, number | string> = { ...anim.properties };
   if (anim.method !== "set" && anim.duration !== undefined) props.duration = anim.duration;
   if (anim.ease) props.ease = anim.ease;
@@ -1535,7 +1524,7 @@ function buildTweenStatementCode(timelineVar: string, anim: Omit<GsapAnimation, 
   if (anim.method === "set" && anim.global) {
     return `gsap.set(${selector}, ${objCode});`;
   }
-  return `${timelineVar}.${anim.method}(${selector}, ${objCode}, ${posCode});`;
+  return `${timelineVar}.${tweenMethodCode(anim.method)}(${selector}, ${objCode}, ${posCode});`;
 }
 
 export function updateAnimationInScript(
@@ -1551,7 +1540,7 @@ export function updateAnimationInScript(
     return script;
   }
   const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
+  if (!target || (updates.properties && target.animation.hasUnresolvedKeyframes)) return script;
   applyUpdatesToCall(target.call, updates);
   return recast.print(parsed.ast).code;
 }
@@ -1693,10 +1682,10 @@ export function addAnimationWithKeyframesToScript(
     return { script, id: "" };
   }
 
-  const selector = JSON.stringify(targetSelector);
+  const selector = scriptJson(targetSelector);
   const kfCode = buildKeyframeObjectCode(keyframes, easeEach ? { easeEach } : undefined);
   const varEntries = [`keyframes: ${kfCode}`, `duration: ${valueToCode(duration)}`];
-  if (ease) varEntries.push(`ease: ${JSON.stringify(ease)}`);
+  if (ease) varEntries.push(`ease: ${scriptJson(ease)}`);
   const posCode = valueToCode(position);
   const stmtCode = `${parsed.timelineVar}.to(${selector}, { ${varEntries.join(", ")} }, ${posCode});`;
 
@@ -1824,9 +1813,9 @@ function insertInheritedStateSet(
   }
   const tlVar = parsed.timelineVar;
   const props = Object.entries(properties)
-    .map(([k, v]) => `${k}: ${typeof v === "string" ? JSON.stringify(v) : v}`)
+    .map(([k, v]) => `${safeKey(k)}: ${typeof v === "string" ? scriptJson(v) : v}`)
     .join(", ");
-  const code = `${tlVar}.set(${JSON.stringify(selector)}, { ${props} }, ${position});`;
+  const code = `${tlVar}.set(${scriptJson(selector)}, { ${props} }, ${position});`;
   const newStatement = parseScript(code).program.body[0];
   const anchor = findTimelineDeclarationPath(parsed.ast, tlVar);
   if (anchor) {
@@ -1861,11 +1850,19 @@ export function isStudioHoldSet(anim: GsapAnimation): boolean {
  * so this pass owns it: every call wipes the prior holds and recomputes from the
  * current keyframes, keeping them in sync as keyframes are added/moved/deleted.
  *
- * Idempotent. Only position props (x/y/xPercent/yPercent) are held — opacity/scale
- * keep their authored pre-tween behavior. A tween already starting at 0 needs no
- * hold (no gap before it).
+ * Idempotent. Only position and size props are held — opacity/scale keep their
+ * authored pre-tween behavior. A tween already starting at 0 needs no hold, unless
+ * it is a lone keyframe, which GSAP never renders by itself.
  */
-export function syncPositionHoldsBeforeKeyframes(script: string): string {
+function animationsOf(script: string): GsapAnimation[] | null {
+  try {
+    return parseGsapScript(script).animations;
+  } catch {
+    return null;
+  }
+}
+
+export function syncPositionHoldsBeforeKeyframes(script: string, previous?: string): string {
   let parsed: ParsedGsap;
   try {
     parsed = parseGsapScript(script);
@@ -1877,15 +1874,19 @@ export function syncPositionHoldsBeforeKeyframes(script: string): string {
   const staleHoldIds = parsed.animations.filter(isStudioHoldSet).map((a) => a.id);
   for (const id of staleHoldIds) result = removeAnimationFromScript(result, id);
 
-  // 2. Re-add a hold for each position-keyframed tween that starts after t=0.
+  // 2. Re-add a hold for each keyframed tween keyframeHoldForAnimation pins.
   let reparsed: ParsedGsap;
   try {
     reparsed = parseGsapScript(result);
   } catch {
     return result;
   }
+  const scope = holdScope(
+    parsed.animations,
+    previous === undefined ? null : animationsOf(previous),
+  );
   for (const anim of reparsed.animations) {
-    const posProps = positionHoldForAnimation(anim, reparsed.animations);
+    const posProps = keyframeHoldForAnimation(anim, reparsed.animations, scope);
     if (!posProps) continue;
     result = insertInheritedStateSet(result, anim.targetSelector, 0, {
       ...posProps,
@@ -1943,14 +1944,14 @@ export function splitAnimationsInScript(
     const dur = anim.duration ?? 0;
     const animEnd = pos + dur;
 
-    if (anim.keyframes) {
+    if (authorsKeyframes(anim)) {
       if (pos >= opts.splitTime) {
         result = updateAnimationSelector(result, anim.id, newSelector);
       } else if (animEnd > opts.splitTime) {
         // Spanning keyframes can't be correctly split without renormalizing
         // percentages and durations — leave on original, warn the caller.
         skippedSelectors.push(`${originalSelector} (keyframes spanning split)`);
-        const kfs = anim.keyframes.keyframes;
+        const kfs = anim.keyframes?.keyframes ?? [];
         for (const kf of kfs) {
           const kfTime = pos + (kf.percentage / 100) * dur;
           if (kfTime <= opts.splitTime) {
@@ -1961,7 +1962,10 @@ export function splitAnimationsInScript(
         }
       } else {
         // Entirely before split — extract final keyframe properties
-        const kfs = anim.keyframes.keyframes;
+        if (anim.hasUnresolvedKeyframes) {
+          skippedSelectors.push(`${originalSelector} (unreadable keyframes before split)`);
+        }
+        const kfs = anim.keyframes?.keyframes ?? [];
         if (kfs.length > 0) {
           for (const [k, v] of Object.entries(kfs[kfs.length - 1]!.properties)) {
             inheritedProps[k] = v;
@@ -2070,11 +2074,11 @@ function buildKeyframeObjectCode(
 ): string {
   const entries = mergePercentageKeyframes(keyframes).map((kf) => {
     const props = keyframePropsToCode(kf);
-    if (kf.ease) props.push(`ease: ${JSON.stringify(kf.ease)}`);
+    if (kf.ease) props.push(`ease: ${scriptJson(kf.ease)}`);
     if (kf.auto) props.push(`_auto: 1`);
-    return `${JSON.stringify(`${kf.percentage}%`)}: { ${props.join(", ")} }`;
+    return `${scriptJson(plainPercentKey(kf.percentage))}: { ${props.join(", ")} }`;
   });
-  if (options?.easeEach) entries.push(`easeEach: ${JSON.stringify(options.easeEach)}`);
+  if (options?.easeEach) entries.push(`easeEach: ${scriptJson(options.easeEach)}`);
   return `{ ${entries.join(", ")} }`;
 }
 
@@ -2123,7 +2127,7 @@ function buildKeyframeValueNode(
   const entries = Object.entries(properties)
     .filter(([k]) => k !== "ease")
     .map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
-  if (effectiveEase) entries.push(`ease: ${JSON.stringify(effectiveEase)}`);
+  if (effectiveEase) entries.push(`ease: ${scriptJson(effectiveEase)}`);
   return parseExpr(`{ ${entries.join(", ")} }`);
 }
 
@@ -2133,7 +2137,7 @@ function setObjectExpressionEase(node: AstNode, ease: string): boolean {
   const easeIdx = props.findIndex(
     (property: AstNode) => isObjectProperty(property) && propKeyName(property) === "ease",
   );
-  const easeNode = parseExpr(`({ ease: ${JSON.stringify(ease)} })`).properties[0];
+  const easeNode = parseExpr(`({ ease: ${scriptJson(ease)} })`).properties[0];
   if (easeIdx >= 0) props[easeIdx] = easeNode;
   else props.push(easeNode);
   return true;
@@ -2234,7 +2238,7 @@ function convertArrayKeyframesToObjectNode(varsArg: AstNode, scope: ScopeBinding
     el.properties = (el.properties ?? []).filter(
       (property: AstNode) => !isObjectProperty(property) || propKeyName(property) !== "duration",
     );
-    return `${JSON.stringify(`${timing.percentages[i]}%`)}: ${recast.print(el).code}`;
+    return `${scriptJson(plainPercentKey(timing.percentages[i]!))}: ${recast.print(el).code}`;
   });
   prop.value = parseExpr(`{ ${entries.join(", ")}, easeEach: "none" }`);
   return prop.value;
@@ -2273,7 +2277,7 @@ function locateKeyframeCtx(script: string, animationId: string, percentage: numb
   if (!loc) return null;
   const kfNode = findKeyframesObjectNode(loc.target.call.varsArg);
   if (!kfNode) return null;
-  return { loc, kfNode, pctKey: `${percentage}%` };
+  return { loc, kfNode, pctKey: plainPercentKey(percentage) };
 }
 
 /**
@@ -2306,7 +2310,7 @@ export function addKeyframeToScript(
     kfNode = findKeyframesObjectNode(loc.target.call.varsArg);
     if (!kfNode) return script;
   }
-  const pctKey = `${percentage}%`;
+  const pctKey = plainPercentKey(percentage);
 
   const newValueNode = buildKeyframeValueNode(properties, ease);
 
@@ -2326,7 +2330,7 @@ export function addKeyframeToScript(
     }
   } else {
     // Build the new property node with a quoted percentage key
-    const newProp = parseExpr(`{ ${JSON.stringify(pctKey)}: {} }`).properties[0];
+    const newProp = parseExpr(`{ ${scriptJson(pctKey)}: {} }`).properties[0];
     newProp.value = newValueNode;
 
     // Insert in sorted order by percentage
@@ -2508,11 +2512,16 @@ export function moveKeyframeInScript(
   entries.push({ pct: toPercentage, value: movedValue });
   entries.sort((a, b) => a.pct - b.pct);
 
-  kfNode.properties = entries.map((e) => {
-    const p = parseExpr(`{ ${JSON.stringify(`${e.pct}%`)}: {} }`).properties[0];
-    p.value = e.value;
-    return p;
-  });
+  const pctProps = new Set(filterPercentageProps(kfNode));
+  const kept = (kfNode.properties ?? []).filter((p: AstNode) => !pctProps.has(p));
+  kfNode.properties = [
+    ...entries.map((e) => {
+      const p = parseExpr(`{ ${scriptJson(plainPercentKey(e.pct))}: {} }`).properties[0];
+      p.value = e.value;
+      return p;
+    }),
+    ...kept,
+  ];
   return recast.print(loc.parsed.ast).code;
 }
 
@@ -2549,7 +2558,7 @@ export function resizeKeyframedTweenInScript(
     seen.add(match.prop);
     // Replace only the key node; the value node (incl. _auto + per-keyframe ease)
     // stays verbatim. easeEach is a sibling non-percentage prop, left untouched.
-    match.prop.key = parseExpr(`{ ${JSON.stringify(`${to}%`)}: 0 }`).properties[0].key;
+    match.prop.key = parseExpr(`{ ${scriptJson(plainPercentKey(to))}: 0 }`).properties[0].key;
   }
 
   applyUpdatesToCall(loc.target.call, {
@@ -2666,7 +2675,7 @@ export function updateKeyframeInScript(
       else props.push(node);
     };
     for (const [k, v] of Object.entries(properties)) upsert(k, valueToCode(v));
-    if (ease !== undefined) upsert("ease", JSON.stringify(ease));
+    if (ease !== undefined) upsert("ease", scriptJson(ease));
     return recast.print(loc.parsed.ast).code;
   }
   match.prop.value = buildKeyframeValueNode(properties, ease);
@@ -2695,7 +2704,7 @@ function insertKeyframesProp(
 ): void {
   const fromEntries = Object.entries(fromProps).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
   const toEntries = Object.entries(toProps).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
-  const easeEntry = easeEach ? `, easeEach: ${JSON.stringify(easeEach)}` : "";
+  const easeEntry = easeEach ? `, easeEach: ${scriptJson(easeEach)}` : "";
   const kfCode = `{ "0%": { ${fromEntries.join(", ")} }, "100%": { ${toEntries.join(", ")} }${easeEntry} }`;
   const kfProp = parseExpr(`{ keyframes: {} }`).properties[0];
   kfProp.value = parseExpr(kfCode);
@@ -2717,7 +2726,7 @@ export function convertToKeyframesInScript(
   if (!loc) return script;
 
   const anim = loc.target.animation;
-  if (anim.keyframes) return script;
+  if (authorsKeyframes(anim)) return script;
 
   const { fromProps, toProps } = resolveConversionProps(anim, resolvedFromValues);
   const varsArg = loc.target.call.varsArg;
@@ -2847,7 +2856,7 @@ export function materializeKeyframesInScript(
 
   // Replace dynamic selector with resolved static string
   if (resolvedSelector && loc.target.call.node.arguments[0]) {
-    loc.target.call.node.arguments[0] = parseExpr(JSON.stringify(resolvedSelector));
+    loc.target.call.node.arguments[0] = parseExpr(scriptJson(resolvedSelector));
   }
 
   const kfObjCode = buildKeyframeObjectCode(sortedKeyframes(keyframes), { easeEach });
@@ -2892,6 +2901,7 @@ function buildMotionPathObjectCode(config: {
   segments: ArcPathSegment[];
   autoRotate: boolean | number;
 }): string {
+  assertMotionPathNumbers(config);
   const { waypoints, segments, autoRotate } = config;
   const hasExplicitControlPoints = segments.some((s) => s.cp1 && s.cp2);
   // The simple `path` array supports only one scalar curviness for the whole
@@ -3224,11 +3234,11 @@ export function addMotionPathToScript(
     segments: [{ curviness: 1 }],
     autoRotate: false,
   });
-  const selector = JSON.stringify(targetSelector);
+  const selector = scriptJson(targetSelector);
   const varEntries = [
     `motionPath: ${motionPathCode}`,
     `duration: ${valueToCode(duration)}`,
-    `ease: ${JSON.stringify(ease)}`,
+    `ease: ${scriptJson(ease)}`,
   ];
   const stmtCode = `${parsed.timelineVar}.to(${selector}, { ${varEntries.join(", ")} }, ${valueToCode(position)});`;
   const newStatement = parseScript(stmtCode).program.body[0];
@@ -3266,6 +3276,7 @@ export function splitIntoPropertyGroups(
   if (!loc) return { script, ids: [animationId] };
 
   const anim = loc.target.animation;
+  if (anim.hasUnresolvedKeyframes) return { script, ids: [animationId] };
 
   // Collect the properties to partition. For keyframed tweens, gather the
   // union of all properties across all keyframes. For flat tweens, use the
@@ -3352,7 +3363,8 @@ export function splitIntoPropertyGroups(
         typeof anim.position === "number" ? anim.position : 0,
         anim.duration ?? 0.5,
         groupKeyframes,
-        anim.keyframes.easeEach ?? anim.ease,
+        anim.keyframes.ease ?? anim.ease,
+        anim.keyframes.easeEach,
       );
       result = addResult.script;
     } else {
@@ -3424,7 +3436,7 @@ export function unrollDynamicAnimations(
     typeof position === "number"
       ? String(position)
       : typeof position === "string"
-        ? JSON.stringify(position)
+        ? scriptJson(position)
         : "0";
 
   // Find the enclosing loop (for/forEach) by walking up the AST path
@@ -3459,7 +3471,7 @@ export function unrollDynamicAnimations(
       easeEach: el.easeEach,
     });
     calls.push(
-      `${loc.parsed.timelineVar}.to(${JSON.stringify(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${JSON.stringify(ease)} }, ${posCode});`,
+      `${loc.parsed.timelineVar}.to(${scriptJson(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${scriptJson(ease)} }, ${posCode});`,
     );
   }
 

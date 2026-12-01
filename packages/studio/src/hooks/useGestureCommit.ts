@@ -16,8 +16,19 @@ import { trackPreviewEditResult } from "../utils/previewFeatureUsage";
 import { observeGsapGesture } from "./gsapGestureOutcome";
 import { roundTo3 } from "../utils/rounding";
 import { classifyPropertyGroup } from "@hyperframes/core/gsap-parser";
-import { isInstantHold, idSelector, writeTargetSelector, tweenTargetsElement } from "./gsapShared";
+import {
+  isInstantHold,
+  idSelector,
+  keyframeEases,
+  writeTargetSelector,
+  tweenTargetsElement,
+} from "./gsapShared";
 import { useStableHandlers } from "./useStableHandlers";
+import { previewFrameOpaque } from "../player/lib/previewChannel";
+import { previewGestureBase } from "../player/lib/previewElements";
+import type { EditingGestureBase } from "@hyperframes/core/runtime/editing-port";
+import { progressAtTime, runEaseOf, timeAtProgress, warpsTime } from "../utils/gsapKeyframeEases";
+import { countOf } from "../utils/countOf";
 
 type RecordedKeyframe = {
   percentage: number;
@@ -124,6 +135,7 @@ export function useGestureCommit({
   const recordingMethodRef = useRef<"button" | "keyboard">("button");
   const recordingStartTimeRef = useRef(0);
   const commitInFlightRef = useRef(false);
+  const pendingStartRef = useRef(0);
   // Capture selection at recording start so commit always targets the recorded element,
   // even if the user's selection changes mid-recording.
   const capturedSelectionRef = useRef<DomEditSelection | null>(null);
@@ -143,8 +155,17 @@ export function useGestureCommit({
   }, [gestureRecording, isGestureRecordingRef]);
 
   useEffect(() => {
-    if (readOnlyPreview && gestureStateRef.current === "recording") cancelRecording();
+    if (!readOnlyPreview) return;
+    pendingStartRef.current++;
+    if (gestureStateRef.current === "recording") cancelRecording();
   }, [cancelRecording, readOnlyPreview]);
+
+  useEffect(
+    () => () => {
+      pendingStartRef.current++;
+    },
+    [],
+  );
 
   // fallow-ignore-next-line complexity
   const stopAndCommitRecording = useCallback(async () => {
@@ -175,11 +196,11 @@ export function useGestureCommit({
         frozenSamples.length > 0 ? (frozenSamples[frozenSamples.length - 1]?.time ?? 0) : 0;
 
       if (frozenSamples.length <= 2) {
-        showToast("No gesture detected — move the pointer while recording", "error");
+        showToast("No gesture detected. Move the pointer while recording", "error");
         return;
       }
       if (duration <= 0) {
-        showToast("Recording too short — try again", "error");
+        showToast("Recording too short. Try again", "error");
         return;
       }
 
@@ -206,7 +227,7 @@ export function useGestureCommit({
       // would record the gesture onto every sibling sharing it.
       const selector = sel.id ? idSelector(sel.id) : sel.selector;
       if (!selector) {
-        showToast("Cannot save — element has no selector", "error");
+        showToast("Cannot save: element has no selector", "error");
         return;
       }
       // A recorded gesture becomes a NEW tween, so its target must address one
@@ -269,25 +290,34 @@ export function useGestureCommit({
 
             if (overlaps) {
               const existingKfs = existingPositionTween.keyframes?.keyframes ?? [];
-              const rangeStartPct =
+              const startTimePct =
                 tweenDur > 0 ? Math.max(0, ((recStart - tweenStart) / tweenDur) * 100) : 0;
-              const rangeEndPct =
+              const endTimePct =
                 tweenDur > 0 ? Math.min(100, ((recEnd - tweenStart) / tweenDur) * 100) : 100;
+              const runEase = runEaseOf(existingPositionTween);
+              const roundPct = warpsTime(runEase) ? (pct: number) => pct : roundTo3;
 
               const preserved = existingKfs
-                .filter(
-                  (kf) => kf.percentage < rangeStartPct - 0.5 || kf.percentage > rangeEndPct + 0.5,
-                )
+                .filter((kf) => {
+                  const playsAt = timeAtProgress(runEase, kf.percentage);
+                  return playsAt < startTimePct - 0.5 || playsAt > endTimePct + 0.5;
+                })
                 .map((kf) => ({
                   percentage: kf.percentage,
                   properties: kf.properties,
                   ...(kf.ease ? { ease: kf.ease } : {}),
                 }));
 
-              const mapped = keyframes.map((kf) => ({
-                percentage: rangeStartPct + (kf.percentage / 100) * (rangeEndPct - rangeStartPct),
+              const constantSpeed = { ease: "none" };
+              const mapped = keyframes.map((kf, index) => ({
+                percentage: roundPct(
+                  progressAtTime(
+                    runEase,
+                    startTimePct + (kf.percentage / 100) * (endTimePct - startTimePct),
+                  ),
+                ),
                 properties: kf.properties,
-                ...(kf.ease ? { ease: kf.ease } : {}),
+                ...(kf.ease ? { ease: kf.ease } : index > 0 ? constantSpeed : {}),
               }));
 
               const merged = [...preserved, ...mapped].sort((a, b) => a.percentage - b.percentage);
@@ -303,6 +333,7 @@ export function useGestureCommit({
                       : tweenStart,
                   duration: tweenDur,
                   keyframes: merged,
+                  ...keyframeEases(existingPositionTween),
                 },
                 { label: "Gesture recording (merge)", softReload: true, keyframeAction: "add" },
               );
@@ -358,7 +389,7 @@ export function useGestureCommit({
         }
         trackPreviewEditResult("gesture_recording", recordingMethodRef.current, outcome.finish());
       }
-      showToast(`Recorded ${sortedPcts.length} keyframes`, "info");
+      showToast(`Recorded ${countOf(sortedPcts.length, "keyframe")}`, "info");
     } catch (err) {
       console.error("[GR:error]", err);
       showToast(`Gesture commit failed: ${err}`, "error");
@@ -395,22 +426,38 @@ export function useGestureCommit({
       }
       const iframe = previewIframeRef.current;
       if (!iframe) {
-        showToast("Preview not ready — try again", "error");
+        showToast("Preview not ready. Try again", "error");
         return;
       }
 
-      const store = usePlayerStore.getState();
-      recordingMethodRef.current = method;
-      recordingStartTimeRef.current = store.currentTime;
-      const elementEnd = recordingEnd(sel);
-      capturedSelectionRef.current = sel;
-      capturedAnimationsRef.current = domEditSessionRef.current.selectedGsapAnimations ?? [];
-      gestureRecording.startRecording(sel.element, iframe, elementEnd);
-      gestureStateRef.current = "recording";
-      isGestureRecordingRef.current = true;
-      setGestureState("recording");
-
-      armAutoStop(elementEnd);
+      const begin = (sealedBase?: EditingGestureBase | null) => {
+        if (isGestureRecordingRef.current) return;
+        const elementEnd = recordingEnd(sel);
+        const startTime = usePlayerStore.getState().currentTime;
+        if (!gestureRecording.startRecording(sel.element, iframe, elementEnd, sealedBase)) {
+          showToast("Preview not ready. Try again", "error");
+          return;
+        }
+        recordingMethodRef.current = method;
+        recordingStartTimeRef.current = startTime;
+        capturedSelectionRef.current = sel;
+        capturedAnimationsRef.current = domEditSessionRef.current.selectedGsapAnimations ?? [];
+        gestureStateRef.current = "recording";
+        isGestureRecordingRef.current = true;
+        setGestureState("recording");
+        armAutoStop(elementEnd);
+      };
+      const pending = ++pendingStartRef.current;
+      const stillAimed = () =>
+        pending === pendingStartRef.current &&
+        previewIframeRef.current === iframe &&
+        domEditSessionRef.current.domEditSelection?.element === sel.element;
+      if (!previewFrameOpaque(iframe)) begin();
+      else if (!sel.handle) begin(null);
+      else
+        void previewGestureBase(iframe, [sel.handle]).then((bases) => {
+          if (stillAimed()) begin(bases?.[0] ?? null);
+        });
     },
     [
       gestureRecording,

@@ -8,8 +8,8 @@
  *   HyperFramesElement is the editing view (ALL editable elements, with raw attrs).
  */
 
-import { parseHTML } from "linkedom";
-import { ensureHfIds, isCompositionTemplate } from "@hyperframes/parsers/hf-ids";
+import { parseHTMLContent } from "@hyperframes/core/compiler/html-document";
+import { EXCLUDED_TAGS, ensureHfIds, isCompositionTemplate } from "@hyperframes/parsers/hf-ids";
 import { parseGsapScriptAcornForWrite } from "@hyperframes/core/gsap-parser-acorn";
 import {
   findRoot,
@@ -20,18 +20,6 @@ import {
   querySelectorAllDeep,
 } from "./engine/model.js";
 import type { HyperFramesElement, SdkDocument } from "./types.js";
-
-// Tags that carry no editable content and must not enter the element tree.
-const EXCLUDED_TAGS = new Set([
-  "script",
-  "style",
-  "template",
-  "meta",
-  "link",
-  "noscript",
-  "base",
-  "head",
-]);
 
 // Snapshot text is TRIMMED for display (markup indentation produces noisy
 // whitespace text nodes). The raw text target is shared with setText so shadow
@@ -150,7 +138,8 @@ function buildElement(
   animationIdsByHfId: Map<string, string[]>,
 ): HyperFramesElement | null {
   const tag = el.tagName.toLowerCase();
-  if (EXCLUDED_TAGS.has(tag)) return null;
+  // `head` holds no content but isn't a text-edit target the shared set has to refuse, so only the tree leaves it out.
+  if (EXCLUDED_TAGS.has(tag) || tag === "head") return null;
 
   const id = el.getAttribute("data-hf-id") ?? "";
   if (!id) return null; // should never happen after ensureHfIds, but guard defensively
@@ -261,11 +250,7 @@ export function buildRoots(document: Document): HyperFramesElement[] {
 export function buildDocument(html: string): SdkDocument {
   const stamped = ensureHfIds(html);
 
-  const hasShell = /<!doctype|<html[\s>]/i.test(stamped);
-  const wrapped = !hasShell;
-  const { document } = wrapped
-    ? parseHTML(`<!DOCTYPE html><html><head></head><body>${stamped}</body></html>`)
-    : parseHTML(stamped);
+  const document = parseHTMLContent(stamped);
 
   const dims = extractDimensions(document);
 

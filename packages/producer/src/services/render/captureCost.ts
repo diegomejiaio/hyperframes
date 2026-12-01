@@ -17,12 +17,16 @@ import {
   type CaptureSession,
   type EngineConfig,
   type WorkerSizing,
+  type WorkerSizingConfig,
   calculateOptimalWorkers,
   captureFrameToBuffer,
+  clearStaticDedupAnchor,
   closeCaptureSession,
   computeWorkerSizing,
   createCaptureSession,
   initializeSession,
+  readChromeCpuSeconds,
+  resolveBrowserGpuMode,
 } from "@hyperframes/engine";
 import type { CompiledComposition } from "../htmlCompiler.js";
 import type { FileServerHandle } from "../fileServer.js";
@@ -34,6 +38,10 @@ export interface CaptureCostEstimate {
   multiplier: number;
   reasons: string[];
   p95Ms?: number;
+  medianMs?: number;
+  coresPerWorker?: number;
+  /** The browser's memory after the samples, which a page can allocate on its first drawn frame. */
+  browserRssMb?: number;
 }
 
 export interface CaptureCalibrationSample {
@@ -99,12 +107,17 @@ function combineCaptureCostEstimates(
       multiplier: staticCost.multiplier,
       reasons: [...staticCost.reasons, ...measuredCost.reasons],
       p95Ms: measuredCost.p95Ms,
+      medianMs: measuredCost.medianMs,
     };
   }
   return {
     multiplier: measuredCost.multiplier,
     reasons: [...measuredCost.reasons, ...staticCost.reasons],
     p95Ms: measuredCost.p95Ms,
+    medianMs: measuredCost.medianMs,
+    // A hint names work the samples can miss, such as a shader transition between two of them.
+    coresPerWorker: staticCost.multiplier > 1 ? undefined : measuredCost.coresPerWorker,
+    browserRssMb: measuredCost.browserRssMb,
   };
 }
 
@@ -116,11 +129,8 @@ function combineCaptureCostEstimates(
  * - Auto-sized renders only (`requestedWorkers === undefined`) — the field
  *   failure was auto sizing, and an explicit `--workers N` is the operator's
  *   own call.
- * - Not enforced as a cap yet — the per-worker budget constant is derived
- *   from one field report; the `workers_heap_*` telemetry emitted with the
- *   sizing decides whether to enforce (see the TODO on HEAP_PER_WORKER_MB in
- *   @hyperframes/engine's parallelCoordinator). The message gives the
- *   operator the actionable knobs today.
+ * - Auto sizing is capped at the heap budget (computeWorkerSizing), so the
+ *   warning cannot fire today; it stays for a budget that stops being a cap.
  *
  * Pure so the message shape + firing condition are unit-testable with a
  * synthetic `WorkerSizing` (the real one depends on the host's heap).
@@ -138,10 +148,16 @@ export function buildHeapAdvisoryWarning(
   );
 }
 
+/** Sized by CPU, workers can ask for twice the limit and run at half speed: never past the protocol timeout (#525). */
+function coresToSizeBy(cost: CaptureCostEstimate, protocolTimeout: number): number | undefined {
+  if (cost.browserRssMb === undefined) return undefined;
+  return 2 * (cost.p95Ms ?? Infinity) < protocolTimeout ? cost.coresPerWorker : undefined;
+}
+
 export function resolveRenderWorkerCount(
   totalFrames: number,
   requestedWorkers: number | undefined,
-  cfg: EngineConfig,
+  cfg: EngineConfig & Pick<WorkerSizingConfig, "appleGpuDiskCapture">,
   compiled: Pick<CompiledComposition, "hasShaderTransitions" | "renderModeHints">,
   log: ProducerLogger = defaultLogger,
   measuredCaptureCost?: CaptureCostEstimate,
@@ -156,7 +172,7 @@ export function resolveRenderWorkerCount(
   const reasonCodes = new Set(compiled.renderModeHints.reasons.map((r) => r.code));
   if (reasonCodes.has("htmlInCanvas")) {
     log.warn(
-      "[Render] html-in-canvas (drawElementImage) detected — pinning to 1 worker (Chrome concurrency limitation).",
+      "[Render] html-in-canvas (drawElementImage) detected, pinning to 1 worker (Chrome concurrency limitation).",
       { requestedWorkers },
     );
     return 1;
@@ -169,7 +185,7 @@ export function resolveRenderWorkerCount(
   // every path into capture.
   if (cfg.lowMemoryMode && requestedWorkers === undefined) {
     log.info(
-      "[Render] Low-memory profile — pinning to 1 capture worker (auto-worker calibration skipped).",
+      "[Render] Low-memory profile, pinning to 1 capture worker (auto-worker calibration skipped).",
     );
     return 1;
   }
@@ -181,6 +197,8 @@ export function resolveRenderWorkerCount(
   const sizing = computeWorkerSizing(totalFrames, requestedWorkers, {
     ...cfg,
     captureCostMultiplier: captureCost.multiplier,
+    measuredCoresPerWorker: coresToSizeBy(captureCost, cfg.protocolTimeout),
+    measuredBrowserRssMb: captureCost.browserRssMb,
   });
   // The heap advisory is deliberately NOT logged here: this function's
   // "no unexpected warns" unit-test contract would become dependent on the
@@ -230,6 +248,12 @@ export function estimateMeasuredCaptureCostMultiplier(
     return { multiplier: 1, reasons: [] };
   }
   const p95Ms = Math.round(p95Sample.captureTimeMs);
+  const mid = sorted.length / 2;
+  const medianMs = Math.round(
+    sorted.length % 2 === 1
+      ? sorted[Math.floor(mid)]!.captureTimeMs
+      : (sorted[mid - 1]!.captureTimeMs + sorted[mid]!.captureTimeMs) / 2,
+  );
   const multiplier = Math.min(
     MAX_MEASURED_CAPTURE_COST_MULTIPLIER,
     Math.max(1, Math.round((p95Ms / CAPTURE_CALIBRATION_TARGET_MS) * 100) / 100),
@@ -239,7 +263,41 @@ export function estimateMeasuredCaptureCostMultiplier(
     multiplier,
     reasons: multiplier > 1 ? [`calibration-p95=${p95Ms}ms`] : [],
     p95Ms,
+    medianMs,
   };
+}
+
+/** Auto mode chose the hardware GPU and calibration measured it slow: worth timing software too. */
+export function shouldCalibrateSoftwareGpu(
+  requestedMode: EngineConfig["browserGpuMode"],
+  resolvedMode: "software" | "hardware",
+  hardware: CaptureCostEstimate | undefined,
+): boolean {
+  return (
+    requestedMode === "auto" &&
+    resolvedMode === "hardware" &&
+    hardware !== undefined &&
+    hardware.multiplier > 1 &&
+    hardware.p95Ms !== undefined
+  );
+}
+
+export function settleAutoGpuChoice(
+  hardware: CaptureCostEstimate | undefined,
+  software: CaptureCostEstimate | undefined,
+): "software" | "hardware" | undefined {
+  if (hardware?.p95Ms === undefined) return undefined;
+  if (hardware.multiplier <= 1) return "hardware";
+  if (software?.p95Ms === undefined) return undefined;
+  return software.p95Ms < hardware.p95Ms ? "software" : "hardware";
+}
+
+/** Auto mode keeps the hardware GPU unless software measured strictly faster. */
+export function pickAutoGpuModeFromCalibration(
+  hardware: CaptureCostEstimate,
+  software: CaptureCostEstimate | undefined,
+): "software" | "hardware" {
+  return settleAutoGpuChoice(hardware, software) ?? "hardware";
 }
 
 export function selectCaptureCalibrationFrames(totalFrames: number): number[] {
@@ -262,8 +320,10 @@ export async function measureCaptureCostFromSession(
   totalFrames: number,
   fps: number,
   log?: ProducerLogger,
+  /** The film frame a range render starts at; samples are taken inside its window. */
+  firstFrame = 0,
 ): Promise<{ estimate: CaptureCostEstimate; samples: CaptureCalibrationSample[] }> {
-  const sampledFrames = selectCaptureCalibrationFrames(totalFrames);
+  const sampledFrames = selectCaptureCalibrationFrames(totalFrames).map((i) => firstFrame + i);
   const samples: CaptureCalibrationSample[] = [];
   const totalSamples = sampledFrames.length;
 
@@ -288,7 +348,7 @@ export async function measureCaptureCostFromSession(
     }
   } finally {
     session.staticFrames = savedStaticFrames;
-    session.lastFrameBuffer = undefined;
+    clearStaticDedupAnchor(session);
   }
 
   const estimate = estimateMeasuredCaptureCostMultiplier(samples);
@@ -302,6 +362,18 @@ export async function measureCaptureCostFromSession(
   };
 }
 
+export function chromeCoresUsed(
+  before: ReadonlyMap<number, number> | undefined,
+  after: ReadonlyMap<number, number> | undefined,
+  elapsedMs: number,
+): number | undefined {
+  if (!before || !after || elapsedMs <= 0) return undefined;
+  for (const pid of before.keys()) if (!after.has(pid)) return undefined;
+  const total = (cpu: ReadonlyMap<number, number>) => [...cpu.values()].reduce((a, b) => a + b, 0);
+  const cores = (total(after) - total(before)) / (elapsedMs / 1000);
+  return cores > 0 ? cores : undefined;
+}
+
 export function logCaptureCalibrationResult(
   calibration: { estimate: CaptureCostEstimate; samples: CaptureCalibrationSample[] },
   log: ProducerLogger,
@@ -310,12 +382,16 @@ export function logCaptureCalibrationResult(
     log.warn("[Render] Measured slow frame capture during auto-worker calibration.", {
       multiplier: calibration.estimate.multiplier,
       p95Ms: calibration.estimate.p95Ms,
+      coresPerWorker: calibration.estimate.coresPerWorker,
+      browserRssMb: calibration.estimate.browserRssMb,
       sampledFrames: calibration.samples.map((sample) => sample.frameIndex),
+      sampleMs: calibration.samples.map((sample) => Math.round(sample.captureTimeMs)),
     });
   } else {
     log.debug("[Render] Auto-worker calibration kept baseline capture cost.", {
       p95Ms: calibration.estimate.p95Ms,
       sampledFrames: calibration.samples.map((sample) => sample.frameIndex),
+      sampleMs: calibration.samples.map((sample) => Math.round(sample.captureTimeMs)),
     });
   }
 }
@@ -345,6 +421,8 @@ export interface CaptureCalibrationOutcome {
   probeSession: CaptureSession | null;
   /** Buffer of whichever session was active last; the sequencer uses it for the error-path tail. */
   lastBrowserConsole: string[];
+  /** The final calibration failure was a `Runtime.evaluate` timeout: the page never answered. */
+  calibrationEvaluateTimedOut: boolean;
 }
 
 /**
@@ -383,6 +461,7 @@ export async function runCaptureCalibration(input: {
   let probeSession = input.probeSession;
   let forceScreenshot = input.forceScreenshot;
   let lastBrowserConsole: string[] = [];
+  let calibrationEvaluateTimedOut = false;
 
   const fps = fpsToNumber(job.config.fps);
   // Holds whichever calibration session is currently open. The closure
@@ -419,7 +498,30 @@ export async function runCaptureCalibration(input: {
     }
     assertNotAborted();
     log.info("Calibration session ready, capturing test frames...");
-    const result = await measureCaptureCostFromSession(session, totalFrames, fps, log);
+    const readCpu = () =>
+      readChromeCpuSeconds(() => session.browser.target().createCDPSession()).catch(
+        () => undefined,
+      );
+    // A GPU's work is not CPU time, so only a software GPU's reading says how many workers fit.
+    const softwareGpu = (await resolveBrowserGpuMode(sessionCfg.browserGpuMode)) === "software";
+    const cpuBefore = softwareGpu ? await readCpu() : undefined;
+    const startedAt = performance.now();
+    const result = await measureCaptureCostFromSession(
+      session,
+      totalFrames,
+      fps,
+      log,
+      job.frameWindow?.startFrame,
+    );
+    const elapsedMs = performance.now() - startedAt;
+    const cpuAfter = cpuBefore && (await readCpu());
+    result.estimate.coresPerWorker = chromeCoresUsed(cpuBefore, cpuAfter, elapsedMs);
+    if (result.estimate.coresPerWorker !== undefined) {
+      const before = session.chromeMemory?.stats().samples ?? 0;
+      await session.chromeMemory?.sampleOnce();
+      const memory = session.chromeMemory?.stats();
+      if (memory && memory.samples > before) result.estimate.browserRssMb = memory.rssLastMb;
+    }
     logCaptureCalibrationResult(result, log);
     return result;
   };
@@ -442,6 +544,7 @@ export async function runCaptureCalibration(input: {
       !forceScreenshot && shouldFallbackToScreenshotAfterCalibrationError(error);
     if (!shouldFallback) {
       calibration = createFailedCaptureCalibrationEstimate("calibration-failed");
+      calibrationEvaluateTimedOut = isEvaluateTimeout(error);
       log.warn("[Render] Auto-worker calibration failed; using conservative worker budget.", {
         protocolTimeout: calibrationCfg.protocolTimeout,
         error: error instanceof Error ? error.message : String(error),
@@ -483,6 +586,7 @@ export async function runCaptureCalibration(input: {
         );
       } catch (fallbackError) {
         calibration = createFailedCaptureCalibrationEstimate("calibration-screenshot-failed");
+        calibrationEvaluateTimedOut = isEvaluateTimeout(fallbackError);
         log.warn(
           "[Render] Screenshot auto-worker calibration failed after BeginFrame fallback; using conservative worker budget.",
           {
@@ -499,7 +603,17 @@ export async function runCaptureCalibration(input: {
     }
   }
 
-  return { calibration, forceScreenshot, probeSession, lastBrowserConsole };
+  return {
+    calibration,
+    forceScreenshot,
+    probeSession,
+    lastBrowserConsole,
+    calibrationEvaluateTimedOut,
+  };
+}
+
+export function isEvaluateTimeout(error: unknown): boolean {
+  return /Runtime\.evaluate timed out/i.test(normalizeErrorMessage(error));
 }
 
 /**

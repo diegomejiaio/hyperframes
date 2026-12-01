@@ -11,11 +11,36 @@ import {
 // Deep import: the mount path is not part of core's published export map (it is
 // bundled into the runtime IIFE, not imported by consumers). Same shape as
 // engine/src/services/videoFrameExtractor.test.ts reaching into core's runtime.
-import { loadExternalCompositions } from "../../../core/src/runtime/compositionLoader.js";
+import { loadCompositions } from "../../../core/src/runtime/compositionLoader.js";
 import { compileForRender } from "./htmlCompiler.js";
 import { getVerifiedHyperframeRuntimeSource } from "./hyperframeRuntimeLoader.js";
 
+vi.mock("../utils/urlDownloader.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../utils/urlDownloader.js")>()),
+  fetchPublicHttpsText: async () => {
+    throw new Error("offline test");
+  },
+}));
+Object.assign(
+  (
+    window as unknown as {
+      happyDOM: {
+        settings: { disableCSSFileLoading: boolean; handleDisabledFileLoadingAsSuccess: boolean };
+      };
+    }
+  ).happyDOM.settings,
+  { disableCSSFileLoading: true, handleDisabledFileLoadingAsSuccess: true },
+);
+
 const tempDirs: string[] = [];
+
+const nativeQuerySelector = Element.prototype.querySelector;
+const nativeQuerySelectorAll = Element.prototype.querySelectorAll;
+afterEach(() => {
+  Element.prototype.querySelector = nativeQuerySelector;
+  Element.prototype.querySelectorAll = nativeQuerySelectorAll;
+  delete window.__hfSvgSelectorAliases;
+});
 
 beforeAll(() => {
   // The mount path scopes CSS with CSS.escape, which the DOM stub omits.
@@ -66,7 +91,7 @@ async function mountContract(dir: string, indexHtml: string): Promise<ParityCont
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
     Promise.resolve(new Response(readFileSync(join(dir, String(input)), "utf8"), { status: 200 })),
   );
-  await loadExternalCompositions({
+  await loadCompositions({
     injectedStyles: [],
     injectedScripts: [],
     injectedLinks: [],
@@ -413,11 +438,10 @@ const subCompositions = (files: Record<string, string>) =>
  *
  * - `runtimeBootstrap` / `variableBootstrap` — the runtime IIFE and the variable
  *   bootstrap script are injected by the player and the producer AROUND a mount,
- *   never by `loadExternalCompositions`. Comparing them would compare harnesses.
+ *   never by `loadCompositions`. Comparing them would compare harnesses.
  *
- * Nothing else is excluded. The templated-head-`<link>` divergence this file
- * used to carve out is closed and gated by a fixture above; so is the
- * anonymous-host one. Two divergences remain ungated HERE rather than
+ * Nothing else is excluded. The templated-head-`<link>` and anonymous-host
+ * divergences are gated by fixtures above. Two divergences remain ungated HERE rather than
  * unfixed — an inline `<head>` script and the split between the CSS scope id
  * and the script scope id both live in script bodies, and this contract
  * carries no script-body field. Their gates are the unit suites in
@@ -447,4 +471,73 @@ describe("mount/compile assembly parity", () => {
       expect(result.mount.variableBootstrap).toBe(false);
     },
   );
+});
+
+// fails without the fix: an alias list in authored HTML was read as the compiler's own and fed the CSS rewrite.
+describe("an authored SVG reference alias attribute", () => {
+  const planted = `data-hf-svg-reference-aliases='[{"name":"class","localName":"class","namespaceURI":null,"before":"a","after":"#planted"}]'`;
+  const svg = `<style>[class="a"] { fill: red; }</style><svg><rect class="a" ${planted}/></svg>`;
+  const root = (mounts: string) =>
+    shell(
+      `<main data-composition-id="main" data-start="0" data-width="320" data-height="180" data-duration="1" ${planted}>
+        ${svg}<template id="kept-template"><div>${svg}</div></template>${mounts}
+      </main>`,
+    );
+  const files = {
+    "index.html": root(
+      `<section data-composition-id="card" data-composition-src="card.html" data-start="0" data-duration="1"></section>`,
+    ),
+    "card.html": `<template id="card-template"><article data-composition-id="card" data-width="320" data-height="180">${svg}</article></template>`,
+  };
+  const compiled = {
+    preview: (dir: string) => bundleToSingleHtml(dir),
+    render: async (dir: string) =>
+      (
+        await compileForRender(dir, join(dir, "index.html"), join(dir, ".downloads"), {
+          allowSystemFontCapture: false,
+        })
+      ).html,
+  };
+
+  it.each(
+    Object.entries(compiled).flatMap(
+      ([arm, compile]) =>
+        [
+          [arm, "with a mounted composition", compile, files],
+          [arm, "on a page with no mounts", compile, { "index.html": root("") }],
+        ] as const,
+    ),
+  )("never reaches the %s compile's output %s", async (_arm, _page, compile, pageFiles) => {
+    const html = await compile(project(pageFiles));
+    expect(html).toContain('[class="a"]');
+    expect(html).not.toContain("#planted");
+  });
+
+  it("lets a render compile a page holding an SVG element named template", async () => {
+    const dir = project({
+      "index.html": shell(
+        `<main data-composition-id="main" data-start="0" data-width="320" data-height="180" data-duration="1">
+          <svg><template></template><template><g ${planted}></g></template></svg>
+        </main>`,
+      ),
+    });
+    const html = await compiled.render(dir);
+    expect(html).toMatch(/<svg[^>]*>\s*<template/);
+    expect(html).not.toContain("#planted");
+  });
+
+  it("never reaches a mounted composition's CSS", async () => {
+    const dir = project({
+      ...files,
+      "index.html": shell(
+        `<main data-composition-id="main" data-start="0" data-width="320" data-height="180" data-duration="1">
+          <section data-composition-id="card" data-composition-src="card.html" data-start="0" data-duration="1"></section>
+        </main>`,
+      ),
+    });
+    await mountContract(dir, readFileSync(join(dir, "index.html"), "utf8"));
+    expect(document.documentElement.outerHTML).toContain('[class="a"]');
+    expect(document.documentElement.outerHTML).not.toContain("#planted");
+    expect(document.querySelector("[data-hf-svg-reference-aliases]")).toBeNull();
+  });
 });

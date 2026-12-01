@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { createProjectSignature } from "./projectSignature.js";
+import { parseHTML } from "@hyperframes/parsers/linkedom";
+import { createProjectSignatureAsync } from "./projectSignature.js";
 import { rootHeadContent } from "./subComposition.js";
 import { resolveWithinProject } from "./safePath.js";
+import { descendants } from "./compositionInsertion.js";
 
 const ROOT_COMPOSITION = "index.html";
 // A regex, not a parser: a stray match (say, inside a script string) only widens what a
@@ -49,6 +51,33 @@ function closureOf(read: SourceReader, compPath: string): Set<string> {
   return closure;
 }
 
+/** Whether `compPath` lasts as long as its own timeline (so a trim there could end the film early). */
+export function lengthIsTimeline(projectDir: string, compPath: string): boolean {
+  const read = projectReader(projectDir);
+  const documents = new Map<string, Document>();
+  const elements = (path: string, selector: string) => {
+    let document = documents.get(path);
+    if (!document) documents.set(path, (document = parseHTML(read(path) ?? "").document));
+    return descendants(document, selector);
+  };
+  const comp = normalizeSource(compPath) ?? compPath;
+  const unsized = (path: string) => {
+    const [root] = elements(path, "[data-composition-id]");
+    return Boolean(root && !root.hasAttribute("data-duration"));
+  };
+  // An unsized root lasts as long as every timeline it plays, its compositions' included.
+  if (unsized(ROOT_COMPOSITION)) return true;
+  const hosts = [...closureOf(read, ROOT_COMPOSITION)].flatMap((path) =>
+    elements(path, "[data-composition-src]").filter(
+      (host) => normalizeSource(host.getAttribute("data-composition-src") ?? "") === comp,
+    ),
+  );
+  if (comp === ROOT_COMPOSITION || hosts.length === 0) return unsized(comp);
+  return hosts.some(
+    (host) => !host.hasAttribute("data-duration") && !host.hasAttribute("data-end"),
+  );
+}
+
 // ponytail: this and projectSignature's per-exclusion cache keep one small entry per (project,
 // composition) ever thumbnailed, never evicted; LRU them if a server ever holds thousands.
 const inputSignatures = new Map<string, { projectSignature: string; inputSignature: string }>();
@@ -70,11 +99,11 @@ function rootHashes(read: SourceReader) {
 
 // What a thumbnail of `compPath` renders from: the project minus the compositions the root
 // mounts that `compPath` does not; for a scene the root counts as its head alone.
-export function compositionInputSignature(
+export async function compositionInputSignature(
   projectDir: string,
   compPath: string,
   projectSignature: string,
-): string {
+): Promise<string> {
   const key = `${projectDir}\0${compPath}`;
   const known = inputSignatures.get(key);
   if (known?.projectSignature === projectSignature) return known.inputSignature;
@@ -86,11 +115,12 @@ export function compositionInputSignature(
   );
   let inputSignature: string;
   if (comp === ROOT_COMPOSITION) {
-    inputSignature = createProjectSignature(projectDir, excluded);
+    inputSignature = await createProjectSignatureAsync(projectDir, excluded);
   } else {
     const hashes = rootHashes(read);
     if (!rootMemos.has(projectDir)) rootMemos.set(projectDir, { ...hashes, affected: null });
-    inputSignature = `${createProjectSignature(projectDir, excluded.add(ROOT_COMPOSITION))}:${hashes.head}`;
+    const rest = await createProjectSignatureAsync(projectDir, excluded.add(ROOT_COMPOSITION));
+    inputSignature = `${rest}:${hashes.head}`;
   }
   inputSignatures.set(key, { projectSignature, inputSignature });
   return inputSignature;

@@ -11,11 +11,11 @@
  * randomness, no state carried between paints. That is the determinism
  * contract the exporter's gate depends on.
  *
- * Every failure is loud: the `[HyperFrames] composition script error:` prefix
- * is what the engine turns into `runtime-error:<compId>` and fails fast on, so
- * a broken chain stops a render instead of silently rendering the wrong frame.
+ * Every failure is loud: the engine records the `[HyperFrames] composition script error:`
+ * prefix as a composition script error, which fails a render whose timeline wait times out.
  */
 
+import { wallClearTimeout, wallSetTimeout } from "./wallClock";
 import {
   HF_VFX_ATTR,
   VfxChainError,
@@ -32,6 +32,7 @@ import {
   type HfVfxParamValues,
   type HfVfxRefParam,
 } from "../vfx";
+import { htmlInCanvasForm, markCaptureCanvas, markCaptured } from "../htmlInCanvas";
 import { registerSeekCompletion } from "./adapters/seek-dispatch";
 import { isCanvasElement, isHtmlElement } from "./domRealm";
 
@@ -44,7 +45,7 @@ import { isCanvasElement, isHtmlElement } from "./domRealm";
  */
 const VFX_REF_VISIBLE_ATTR = "data-vfx-ref-visible";
 
-/** The prefix `frameCapture.ts` matches to fail a render fast. */
+/** The prefix `frameCapture.ts` records as a composition script error. */
 const VFX_ERROR_LABEL = "[HyperFrames] composition script error:";
 
 /**
@@ -118,6 +119,8 @@ interface VfxCaptureSource {
   visible: boolean;
   /** `.hf-vfx-in` measured 0×0 and that has already been reported once. */
   emptyBoxReported: boolean;
+  /** `.hf-vfx-in` measured 0×0 at registration or the last seek, captured or not. */
+  laidOutEmpty: boolean;
 }
 
 /**
@@ -213,6 +216,12 @@ function reportVfxError(message: string): void {
   console.error(VFX_ERROR_LABEL, `vfx: ${message}`);
 }
 
+/** One frame's capture failed; later frames may still paint, so the engine does not stop the render on it. */
+function reportVfxFrameError(message: string): void {
+  // eslint-disable-next-line no-console
+  console.error(VFX_ERROR_LABEL, `vfx-frame: ${message}`);
+}
+
 function compileShader(
   gl: WebGL2RenderingContext,
   type: number,
@@ -260,7 +269,7 @@ const OUT_BOX = "position:absolute;inset:0;width:100%;height:100%;pointer-events
 
 /** The output canvas the exporter may already have emitted, else a new one. */
 function findOrCreateOut(host: HTMLElement): HTMLCanvasElement {
-  const existing = host.querySelector("canvas.hf-vfx-out");
+  const existing = host.querySelector(":scope > canvas.hf-vfx-out");
   if (isCanvasElement(existing)) {
     // The exporter emits the canvas bare — `<canvas class="hf-vfx-out"></canvas>`
     // — "for layout stability". Adopted untouched it keeps the default
@@ -384,7 +393,6 @@ function resolveRefSource(
   if (cached) return { kind: "source", source: cached };
   const source = resolveCaptureSource(target, gl, `${describeHost(host)}: "${param.key}" source`);
   if (!source) return { kind: "error" };
-  source.visible = source.canvas.hasAttribute(VFX_REF_VISIBLE_ATTR);
   cache.set(target, source);
   return { kind: "source", source };
 }
@@ -460,6 +468,13 @@ function findBackdropWrapper(owner: HTMLElement): HTMLCanvasElement | null {
   return null;
 }
 
+/** The exporter writes `layoutsubtree`; a browser that dropped it needs `content="drawable"` and `drawable` instead. */
+function adoptCaptureForm(canvas: HTMLCanvasElement, inner: HTMLElement): void {
+  if (htmlInCanvasForm() !== "drawable") return;
+  markCaptureCanvas(canvas, "drawable");
+  markCaptured(inner, "drawable");
+}
+
 /**
  * The `<canvas layoutsubtree class="hf-vfx-src">` that supplies `owner`'s
  * pixels, plus its 2-D context. Never injected at runtime: the compiler derives
@@ -483,14 +498,25 @@ function resolveCaptureSource(
   label: string,
 ): VfxCaptureSource | undefined {
   const backdrop = findBackdropWrapper(owner);
-  const canvas = backdrop ?? owner.querySelector("canvas.hf-vfx-src");
+  const canvas = backdrop ?? owner.querySelector(":scope > canvas.hf-vfx-src");
   const inner = isCanvasElement(canvas) ? canvas.querySelector(":scope > .hf-vfx-in") : null;
   if (!isCanvasElement(canvas) || !isHtmlElement(inner)) {
     reportVfxError(
       `${label}: a capturing chain needs ` +
         `<canvas layoutsubtree class="hf-vfx-src"><div class="hf-vfx-in">…</div></canvas> in ` +
-        `source — inside the element for its own pixels, or beside it with ` +
+        `source: inside the element for its own pixels, or beside it with ` +
         `data-vfx-for="${owner.id}" for the layers below it.`,
+    );
+    return undefined;
+  }
+  if (
+    canvas.querySelector("canvas.hf-vfx-src") ||
+    canvas.parentElement?.closest("canvas.hf-vfx-src")
+  ) {
+    reportVfxError(
+      `${label}: a capture canvas nested inside another capture canvas blocks ` +
+        `the renderer's main thread in drawElementImage, so this chain is not ` +
+        `registered. Keep each .hf-vfx-src out of every other .hf-vfx-src subtree.`,
     );
     return undefined;
   }
@@ -502,15 +528,18 @@ function resolveCaptureSource(
     );
     return undefined;
   }
+  adoptCaptureForm(canvas, inner);
   return {
     canvas,
     inner,
     ctx,
     texture: createCaptureTexture(gl),
     backdrop: backdrop !== null,
-    // Only a `ref` source may be visible; `resolveRefSource` sets it.
-    visible: false,
+    // Read here, not by the caller: a canvas reached as a host's own source
+    // and as a ref would otherwise get two objects with opposite `keepBitmap`.
+    visible: canvas.hasAttribute(VFX_REF_VISIBLE_ATTR),
     emptyBoxReported: false,
+    laidOutEmpty: deviceSize(inner) === null,
   };
 }
 
@@ -524,13 +553,8 @@ function resolveCaptureSource(
  * Only the OUTPUT canvas is watched: `.hf-vfx-src` is a 2-D context and is
  * unaffected by GL context loss.
  *
- * Restore is deliberately unhandled — the entry stays lost for as long as this
- * registry does. `initVfx` already re-scans and re-registers every host when
- * the composition mounts and again when a sub-composition arrives, rebuilding
- * every program, texture and framebuffer from scratch; a second, narrower
- * rebuild path for `webglcontextrestored` alone would duplicate that one and
- * be free to drift from it. `preventDefault()` still runs, so the context is
- * restorable if a follow-up wants to take it.
+ * A lost entry stays lost for as long as its registry does; `rebuildLostVfx`
+ * re-runs `initVfx` once the context is restored, the one rebuild path.
  */
 function watchContextLoss(entry: VfxEntry): void {
   entry.out.addEventListener("webglcontextlost", (event) => {
@@ -542,6 +566,12 @@ function watchContextLoss(entry: VfxEntry): void {
     entry.contextLost = true;
     reportVfxError(`${describeHost(entry.host)}: WebGL context lost.`);
   });
+}
+
+/** Rebuilds every chain once none is still waiting on its context: a rebuild on a lost one drops the host for good. */
+export function rebuildLostVfx(root: HTMLElement | null): void {
+  if (!registry.some((entry) => entry.contextLost)) return;
+  if (registry.every((entry) => !entry.gl.isContextLost())) initVfx(root, registryFps);
 }
 
 /** The host's chain, or `null` once the reason it is unusable has been said. */
@@ -675,10 +705,11 @@ function releaseRegistry(): void {
  * unregistered host paints nothing and reports nothing. Re-initialising
  * forgets (and releases) the previous pass's hosts.
  */
-export function initVfx(root: HTMLElement, fps: number): VfxRegistry {
+export function initVfx(root: HTMLElement | null, fps: number): VfxRegistry {
   releaseRegistry();
   registry = [];
   registryFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  if (!root) return registry;
   const hosts = root.querySelectorAll(`[${HF_VFX_ATTR}]`);
   for (const host of hosts) {
     if (!isHtmlElement(host)) continue;
@@ -907,6 +938,18 @@ function resizeCaptureCanvas(src: VfxCaptureSource, size: { width: number; heigh
   if (src.canvas.height !== size.height) src.canvas.height = size.height;
 }
 
+function captureEmpty(
+  entry: VfxEntry,
+  src: VfxCaptureSource,
+  size: { width: number; height: number },
+  mode: CaptureMode,
+): true {
+  resizeCaptureCanvas(src, size);
+  src.ctx.clearRect(0, 0, size.width, size.height);
+  if (mode.upload) uploadCaptureTexture(entry.gl, src);
+  return true;
+}
+
 /**
  * Read one source's pixels into its texture. Both `clearRect`s matter: the
  * first because `drawElementImage` composites onto whatever is there, the
@@ -945,28 +988,23 @@ function captureSource(
   // first. An empty `u_src2` is also the right answer — under Alpha the layer
   // it mattes disappears, under Alpha Inverted it passes, which is what After
   // Effects does with a matte that is not there yet.
-  if (!isPaintableSource(src)) {
-    resizeCaptureCanvas(src, size);
-    src.ctx.clearRect(0, 0, size.width, size.height);
-    if (mode.upload) uploadCaptureTexture(entry.gl, src);
-    return true;
-  }
+  if (!isPaintableSource(src)) return captureEmpty(entry, src, size, mode);
   // The one capture failure Chrome does NOT report: inside a `layoutsubtree`
   // canvas a child sized by `inset`/percentages measures 0×0, and
   // `drawElementImage` then succeeds and draws nothing at all — no throw, no
   // warning, a blank layer. Measured (vault `layoutsubtree-capture-rules`),
-  // so it is checked here and said out loud, once per source rather than once
-  // per frame.
+  // so it is said out loud once per source, and the frame paints from an empty
+  // capture rather than repeating the last one.
   if (deviceSize(src.inner) === null) {
     if (!src.emptyBoxReported) {
       src.emptyBoxReported = true;
-      reportVfxError(
+      reportVfxFrameError(
         `${describeHost(entry.host)}: the .hf-vfx-in wrapper measures 0×0, so its capture ` +
           `would be empty. Inside a layoutsubtree canvas an inset or percentage box has no ` +
-          `size — the wrapper must state an explicit width and height in px.`,
+          `size, so the wrapper must state an explicit width and height in px.`,
       );
     }
-    return false;
+    return captureEmpty(entry, src, size, mode);
   }
   resizeCaptureCanvas(src, size);
   src.ctx.clearRect(0, 0, size.width, size.height);
@@ -1174,14 +1212,14 @@ function awaitCanvasPaint(canvas: HTMLCanvasElement): Promise<"painted" | "timeo
     const finish = (outcome: "painted" | "timeout"): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      wallClearTimeout(timer);
       canvas.removeEventListener("paint", onPaint);
       resolve(outcome);
     };
     const onPaint = (): void => finish("painted");
     // Cleared by `finish`, so the common case adds no latency and leaves no
     // timer behind; on a canvas that never paints it is the only way out.
-    const timer = setTimeout(() => finish("timeout"), CAPTURE_PAINT_TIMEOUT_MS);
+    const timer = wallSetTimeout(() => finish("timeout"), CAPTURE_PAINT_TIMEOUT_MS);
     canvas.addEventListener("paint", onPaint, { once: true });
     try {
       (canvas as RequestPaintCanvas).requestPaint?.();
@@ -1201,7 +1239,7 @@ function awaitCanvasPaint(canvas: HTMLCanvasElement): Promise<"painted" | "timeo
 async function awaitSourcePaints(entry: VfxEntry, sources: VfxCaptureSource[]): Promise<boolean> {
   const outcomes = await Promise.all(sources.map((source) => awaitCanvasPaint(source.canvas)));
   if (!outcomes.includes("timeout")) return true;
-  reportVfxError(
+  reportVfxFrameError(
     `${describeHost(entry.host)}: no paint arrived within ${CAPTURE_PAINT_TIMEOUT_MS}ms, so ` +
       `this frame's capture was skipped (a BeginFrame-controlled compositor without a tick ` +
       `for this frame is a known cause).`,
@@ -1304,6 +1342,15 @@ async function capturePreviewThenPaint(
   await Promise.all(entries.map((entry) => capturePaintedHost(entry, t, seq, speculative)));
 }
 
+/** A `.hf-vfx-in` first painted at 0×0 and then sized can stay blank in its capture until re-inserted (measured). */
+function reinsertRegrownSources(): void {
+  for (const src of registry.flatMap(entrySources)) {
+    const empty = deviceSize(src.inner) === null;
+    if (src.laidOutEmpty && !empty) src.canvas.insertBefore(src.inner, src.inner.nextSibling);
+    src.laidOutEmpty = empty;
+  }
+}
+
 /**
  * Repaint every registered chain for composition-local time `t`. Called from
  * the runtime transport's `seek` (preview) and `renderSeek` (engine) — the two
@@ -1337,6 +1384,7 @@ async function capturePreviewThenPaint(
 export function paintVfx(t: number, options?: { engineMode?: boolean }): void {
   lastPaintTime = t;
   const seq = ++paintSeq;
+  reinsertRegrownSources();
   const capturing: VfxEntry[] = [];
   for (const entry of registry) {
     // Reported once, at the moment of loss; repeating it per frame is spam.
@@ -1367,5 +1415,8 @@ export function paintVfx(t: number, options?: { engineMode?: boolean }): void {
   // `__hf_page_composite_resolve` — so a `self` chain painted nothing there, in
   // silence. The runtime has to be able to finish its own frame.
   if (options?.engineMode) armPageComposite();
-  registerSeekCompletion(capturePreviewThenPaint(capturing, t, seq, options?.engineMode === true));
+  registerSeekCompletion(
+    capturePreviewThenPaint(capturing, t, seq, options?.engineMode === true),
+    "vfx",
+  );
 }

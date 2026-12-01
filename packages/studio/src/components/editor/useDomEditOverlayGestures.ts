@@ -1,3 +1,5 @@
+import * as readout from "./domEditGestureReadoutState";
+import { createPreviewGestureStarts } from "./previewGestureStarts";
 import { trackPreviewEditResult } from "../../utils/previewFeatureUsage";
 // fallow-ignore-file code-duplication
 /**
@@ -14,7 +16,11 @@ import {
   restoreManualOffsetDragMembers,
 } from "./manualOffsetDrag";
 import { manualOffsetMoveRevert, elementLookRevert } from "./gestureUndoRevert";
-import { applyRotationDraft, restoreRotationDraft } from "./rotationDraft";
+import {
+  applyRotationDraft,
+  endRotationGestureIfCurrent,
+  restoreRotationDraft,
+} from "./rotationDraft";
 import {
   applyStudioBoxSize,
   applyStudioBoxSizeDraft,
@@ -28,89 +34,72 @@ import {
   type GroupOverlayItem,
   type OverlayRect,
   orientedOverlayRect,
+  shiftedOverlayRect,
 } from "./domEditOverlayGeometry";
 import {
   BLOCKED_MOVE_THRESHOLD_PX,
-  type GestureKind,
+  drawDraftGroupOutline,
+  drawDraftOverlayRect,
   type GestureState,
   type GroupGestureState,
-  type ResizeHandle,
   type UseDomEditOverlayGesturesOptions,
-  ROTATED_SNAP_BYPASS_DEGREES,
   hasDomEditRotationChanged,
-  lockDragToDominantAxis,
   movesGesture,
-  resolveDomEditRotationGesture,
+  isDomEditGestureTap,
 } from "./domEditOverlayGestures";
-import { resolveCenterResizeSize } from "./domEditResizeLocal";
-import { resolveResizeDraftRect } from "./resizeDraft";
-import {
-  notifyBlockedPress,
-  startGesture as _startGesture,
-  startGroupDrag as _startGroupDrag,
-} from "./domEditOverlayStartGesture";
-import { hugRectForElement } from "./domEditOverlayCrop";
-import {
-  resolveSnapAdjustment,
-  resolveEquidistanceGuides,
-  snapEngagedForTravel,
-  SNAP_THRESHOLD_PX,
-} from "./snapEngine";
+import { endResizeWithoutMember, resolveResizeDraftRect } from "./resizeDraft";
+import { notifyBlockedPress } from "./domEditOverlayStartGesture";
 import { logResize, logResizeMove, logResizeSettle } from "../../utils/resizeDebug";
 import { logDrag, logDragSettle, readDragPositions } from "../../utils/dragDebug";
 import { createGroupDragMover } from "./groupDragMove";
 import { DomEditSaveQueueOpenError } from "../../utils/domEditSaveQueue";
 import { beginStudioPendingEdit } from "../../utils/studioPendingEdits";
-
-function isTap(g: { startX: number; startY: number; travelled?: boolean }, e: React.PointerEvent) {
-  return (
-    !g.travelled &&
-    Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < BLOCKED_MOVE_THRESHOLD_PX
-  );
-}
+import { releaseEndedGestureHolds } from "../../player/lib/previewChannel";
+import { endChromeInFrameIfReleased } from "./frameDragChrome";
+import { snappedDragDelta } from "./snappedDragDelta";
+import { resizeSizeAt, rotationAt } from "./gestureSteps";
 
 function logGestureCommitFailure(message: string, error: unknown): void {
   if (error instanceof DomEditSaveQueueOpenError) return;
   console.error(message, error);
 }
 
+const releaseHolds = () => {
+  releaseEndedGestureHolds();
+  endChromeInFrameIfReleased();
+};
+
 export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGesturesOptions) {
-  const setDraftOverlayRect = (next: OverlayRect) => {
-    opts.setOverlayRect(next);
-  };
+  const setDraftOverlayRect = (next: OverlayRect, syncCropFrame = false) =>
+    drawDraftOverlayRect(opts, next, syncCropFrame);
   const restoreGestureOverlayRect = (g: GestureState) => {
-    setDraftOverlayRect({
-      left: g.originLeft,
-      top: g.originTop,
-      width: g.originWidth,
-      height: g.originHeight,
-      editScaleX: g.editScaleX,
-      editScaleY: g.editScaleY,
-      // Every draft rect must carry the element's rotation: the rotation wrapper
-      // renders rotate(overlayRect.angle), so an omitted angle straightens the
-      // chrome for the duration of the draft (the "straightens while moving" bug).
-      angle: g.actualRotation,
-    });
+    setDraftOverlayRect(
+      {
+        left: g.originLeft,
+        top: g.originTop,
+        width: g.originWidth,
+        height: g.originHeight,
+        editScaleX: g.editScaleX,
+        editScaleY: g.editScaleY,
+        // Rotation keeps the chrome aligned with the element during its draft.
+        angle: g.actualRotation,
+      },
+      g.kind === "drag",
+    );
   };
-  const setDraftGroupOverlayItems = (next: GroupOverlayItem[]) => {
-    opts.setGroupOverlayItems(next);
-  };
+  const setDraftGroupOverlayItems = (next: GroupOverlayItem[]) => drawDraftGroupOutline(opts, next);
 
   const restoreGroupPathOffsets = (g: GroupGestureState) => {
     restoreManualOffsetDragMembers(g.members);
     setDraftGroupOverlayItems(g.originItems);
   };
 
-  const startGroupDrag = (e: React.PointerEvent<HTMLElement>) => _startGroupDrag(e, opts);
-  const startGesture = (
-    kind: GestureKind,
-    e: React.PointerEvent<HTMLElement>,
-    options?: {
-      selection?: DomEditSelection;
-      rect?: OverlayRect | null;
-      resizeHandle?: ResizeHandle;
-    },
-  ) => _startGesture(kind, e, opts, options);
+  const { startGesture, startGroupDrag, endWaitingPress, endHeldPress, releaseWaitingPress } =
+    createPreviewGestureStarts(
+      opts,
+      (event) => moveActiveGesture(event),
+      (event) => releaseActiveGesture(event),
+    );
 
   // A press on a box that cannot move says why at once.
   const startBlockedMove = (e: React.PointerEvent<HTMLElement>, selection: DomEditSelection) => {
@@ -123,12 +112,22 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
 
   const moveGroupDrag = createGroupDragMover(opts, setDraftGroupOverlayItems);
 
-  // fallow-ignore-next-line complexity
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const waiting = opts.waitingPressRef.current;
+    if (waiting && waiting.pointerId === e.pointerId) {
+      if (waiting.released || !movesGesture(waiting, e)) return;
+      waiting.moved = e;
+      waiting.draw?.(e.clientX - waiting.startX, e.clientY - waiting.startY);
+      return;
+    }
+    moveActiveGesture(e);
+  };
+
+  // fallow-ignore-next-line complexity
+  const moveActiveGesture = (e: React.PointerEvent<HTMLDivElement>) => {
     const g = opts.gestureRef.current;
     const groupG = opts.groupGestureRef.current;
     const sel = g?.selection ?? opts.selectionRef.current;
-    const box = opts.boxRef.current;
     const blockedMove = opts.blockedMoveRef.current;
     if (!blockedMove && !g && !groupG) {
       opts.onCanvasPointerMoveRef.current(e, { preferClipAncestor: false });
@@ -145,95 +144,36 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
       return;
     }
 
+    const raw = held?.rawStep;
+    if (raw && raw.x === e.clientX && raw.y === e.clientY) return raw.showReadout();
+    if (held) held.rawStep = undefined;
+
     if (groupG) {
-      if (!isTap(groupG, e)) groupG.travelled = true;
+      if (!isDomEditGestureTap(groupG, e)) groupG.travelled = true;
       moveGroupDrag(groupG, e);
       return;
     }
 
     if (!g || !sel) return;
-    if (!isTap(g, e)) g.travelled = true;
+    if (!isDomEditGestureTap(g, e)) g.travelled = true;
     let dx = e.clientX - g.startX;
     let dy = e.clientY - g.startY;
 
     if (g.kind === "rotate") {
       // Single source of truth: preview the rotation through the GSAP channel (the
       // same channel the commit lands in), not the `--hf-studio-rotation` CSS var.
-      const rotated = resolveDomEditRotationGesture({
-        centerX: g.centerX,
-        centerY: g.centerY,
-        startX: g.startX,
-        startY: g.startY,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        actualAngle: g.actualRotation,
-        snap: e.shiftKey,
-      });
-      applyRotationDraft(sel.element, rotated.angle, g.plainRotation);
+      const angle = rotationAt(g, e);
+      readout.updateGestureReadoutAngle(g.readout, angle, g.actualRotation);
+      applyRotationDraft(sel.element, angle, g.plainRotation);
       return;
     }
 
     if (g.kind === "drag") {
-      const lock = lockDragToDominantAxis(dx, dy, e.shiftKey);
-      dx = lock.dx;
-      dy = lock.dy;
-      const sc = g.snapContext;
-      // Bypass edge-snapping for rotated elements — the snap targets and the
-      // snapped rect are axis-aligned, so snapping a rotated box's AABB shifts it
-      // unpredictably. Rotation ~0 keeps snapping exactly as before.
-      const dragRotated = Math.abs(g.actualRotation) >= ROTATED_SNAP_BYPASS_DEGREES;
-      if (!dragRotated && sc?.snapEnabled && sc.targets.length > 0) {
-        // Snap the element's VISIBLE (crop-hugged) edges, not the full bounds.
-        const movingRect = hugRectForElement(
-          {
-            left: g.originLeft,
-            top: g.originTop,
-            width: g.originWidth,
-            height: g.originHeight,
-            editScaleX: g.editScaleX,
-            editScaleY: g.editScaleY,
-          },
-          g.selection.element,
-        );
-        const allTargets = sc.compositionTarget
-          ? [...sc.targets, sc.compositionTarget]
-          : sc.targets;
-        const snap = resolveSnapAdjustment({
-          movingRect,
-          proposedDx: dx,
-          proposedDy: dy,
-          // Same reason as the group path: a snap on a drag that has not travelled
-          // yet moves the element while the pointer is still.
-          disabledForTravel: !snapEngagedForTravel(dx, dy),
-          targets: allTargets,
-          gridEdges: sc.gridEdges ?? undefined,
-          threshold: SNAP_THRESHOLD_PX,
-          disabled: e.altKey,
-          lockedAxis: lock.lockedAxis,
-        });
-        dx = snap.dx;
-        dy = snap.dy;
-        const movedRect = {
-          left: movingRect.left + dx,
-          top: movingRect.top + dy,
-          width: movingRect.width,
-          height: movingRect.height,
-        };
-        const spacingGuides = e.altKey
-          ? []
-          : resolveEquidistanceGuides({
-              movingRect: movedRect,
-              targets: allTargets,
-              threshold: SNAP_THRESHOLD_PX,
-            });
-        opts.snapGuidesRef.current = { guides: snap.guides, spacingGuides };
-      }
-      g.lastSnappedDx = dx;
-      g.lastSnappedDy = dy;
+      ({ dx, dy } = snappedDragDelta(g, e, opts.snapGuidesRef));
 
       const nextBoxLeft = g.originLeft + dx;
       const nextBoxTop = g.originTop + dy;
-      setDraftOverlayRect({
+      const draftRect = {
         left: nextBoxLeft,
         top: nextBoxTop,
         width: g.originWidth,
@@ -241,33 +181,13 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
         editScaleX: g.editScaleX,
         editScaleY: g.editScaleY,
         angle: g.actualRotation,
-      });
-      if (box) {
-        box.style.left = `${nextBoxLeft}px`;
-        box.style.top = `${nextBoxTop}px`;
-      }
+      };
+      readout.updateGestureReadout(g.readout, draftRect);
+      setDraftOverlayRect(draftRect, true);
       if (g.pathOffsetMember) applyManualOffsetDragDraft(g.pathOffsetMember, dx, dy);
     } else {
-      if (!box) return;
-
-      // CENTER-ANCHORED size (CapCut model): the element scales proportionally
-      // about its CENTER — the scale is the pointer's RADIAL distance from the
-      // element center now over its distance at gesture start. Rotation-invariant
-      // (a distance ignores the angle) and continuous, so all four corners behave
-      // identically and there is no per-axis projection or edge-snapping. Base size
-      // is the element-local px size at gesture start (actualWidth/Height,
-      // GSAP-scale-aware). Corner drag is ALWAYS proportional; there is no
-      // free-form stretch gesture. Edge-snapping is intentionally NOT applied:
-      // with center anchoring both edges move symmetrically, so the corner-anchored
-      // snap math no longer holds — CapCut does not edge-snap during scale either.
-      const nextSize = resolveCenterResizeSize({
-        baseWidth: g.actualWidth,
-        baseHeight: g.actualHeight,
-        pointer: { x: e.clientX, y: e.clientY },
-        pointerStart: { x: g.startX, y: g.startY },
-        centerStart: { x: g.centerX, y: g.centerY },
-      });
-      applyStudioBoxSizeDraft(sel.element, nextSize);
+      const nextSize = resizeSizeAt(g, e);
+      const writtenSize = applyStudioBoxSizeDraft(sel.element, nextSize, g.startLayout);
 
       const overlayEl = opts.overlayRef.current;
       const iframe = opts.iframeRef.current;
@@ -280,6 +200,7 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
         overlayEl,
         iframe,
         measureOrientedRect,
+        { wanted: nextSize, written: writtenSize },
       );
       logResizeMove({
         pointer: { x: e.clientX, y: e.clientY },
@@ -288,35 +209,38 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
         draftRect,
         liveInlineStyle: sel.element.getAttribute("style"),
       });
-      box.style.left = `${draftRect.left}px`;
-      box.style.top = `${draftRect.top}px`;
-      box.style.width = `${draftRect.width}px`;
-      box.style.height = `${draftRect.height}px`;
+      readout.updateGestureReadoutSize(g.readout, draftRect, writtenSize);
       setDraftOverlayRect(draftRect);
     }
   };
 
-  // fallow-ignore-next-line complexity
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const waiting = opts.waitingPressRef.current;
+    if (waiting && waiting.pointerId === e.pointerId) {
+      releaseWaitingPress(waiting, e);
+      opts.suppressNextBoxClickRef.current = true;
+      return;
+    }
+    releaseActiveGesture(e);
+  };
+
+  // fallow-ignore-next-line complexity
+  const releaseActiveGesture = (e: React.PointerEvent<HTMLDivElement>) => {
     opts.snapGuidesRef.current = null;
     const g = opts.gestureRef.current;
     const groupG = opts.groupGestureRef.current;
     const sel = g?.selection ?? opts.selectionRef.current;
-    const box = opts.boxRef.current;
     opts.blockedMoveRef.current = null;
+    opts.rafPausedRef.current = opts.waitingPressRef.current !== null;
 
     if (groupG) {
       opts.groupGestureRef.current = null;
-      opts.rafPausedRef.current = false;
+      releaseHolds();
       const rawDx = e.clientX - groupG.startX;
       const rawDy = e.clientY - groupG.startY;
-      // The click that trails every pointerup has to be eaten either way. The
-      // gesture ref is already cleared above, so by the time it arrives the box
-      // no longer looks busy, and handleBoxClick hands it to the canvas as an
-      // ordinary click — which lands between the members, resolves to nothing,
-      // and deselects the group the drag just moved.
+      // Consume the release click so it cannot deselect the moved group.
       opts.suppressNextBoxClickRef.current = true;
-      if (isTap(groupG, e)) {
+      if (isDomEditGestureTap(groupG, e)) {
         restoreGroupPathOffsets(groupG);
         if (e.shiftKey) {
           opts.onCanvasMouseDown(e as unknown as React.MouseEvent<HTMLDivElement>, {
@@ -331,7 +255,7 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
       setDraftGroupOverlayItems(
         groupG.originItems.map((item) => ({
           ...item,
-          rect: { ...item.rect, left: item.rect.left + dx, top: item.rect.top + dy },
+          rect: shiftedOverlayRect(item.rect, dx, dy),
         })),
       );
       const updates = groupG.members.map((member) => ({
@@ -367,31 +291,20 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
         .finally(() => {
           logDrag("committed", { at: readDragPositions(groupG.members) });
           endManualOffsetDragMembers(groupG.members);
-          // The gesture teardown resumes the paused timelines and re-seeks the
-          // player, which re-renders from whatever the preview currently holds.
-          // If the reloaded source has not landed yet that is the OLD position,
-          // so this is where a snap-back would show.
+          // Teardown re-seeks the player, exposing any stale preview position.
           logDragSettle("settle", groupG.members);
         });
       groupEdit.settle(groupSaved);
       return;
     }
 
-    if (!g || !sel) {
-      opts.gestureRef.current = null;
-      opts.rafPausedRef.current = false;
-      return;
-    }
     opts.gestureRef.current = null;
-    opts.rafPausedRef.current = false;
+    releaseHolds();
+    if (!g || !sel) return;
     const movedDistance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY);
 
-    if (g.kind === "drag" && isTap(g, e)) {
+    if (g.kind === "drag" && isDomEditGestureTap(g, e)) {
       if (g.pathOffsetMember) restoreManualOffsetDragMembers([g.pathOffsetMember]);
-      if (box) {
-        box.style.left = `${g.originLeft}px`;
-        box.style.top = `${g.originTop}px`;
-      }
       restoreGestureOverlayRect(g);
       opts.suppressNextBoxClickRef.current = true;
       opts.onCanvasMouseDown(e as unknown as React.MouseEvent<HTMLDivElement>, {
@@ -408,26 +321,13 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
       } else {
         endStudioManualEditGesture(sel.element, g.manualEditDragToken);
       }
-      if (box) {
-        box.style.width = `${g.originWidth}px`;
-        box.style.height = `${g.originHeight}px`;
-      }
       restoreGestureOverlayRect(g);
       opts.suppressNextBoxClickRef.current = true;
       return;
     }
 
     if (g.kind === "rotate") {
-      const finalRotation = resolveDomEditRotationGesture({
-        centerX: g.centerX,
-        centerY: g.centerY,
-        startX: g.startX,
-        startY: g.startY,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        actualAngle: g.actualRotation,
-        snap: e.shiftKey,
-      });
+      const finalAngle = rotationAt(g, e);
       const restoreRotation = () =>
         restoreRotationDraft(
           sel.element,
@@ -435,14 +335,13 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
           g.initialRotation,
           g.plainRotation !== null,
         );
-      if (!hasDomEditRotationChanged(g.actualRotation, finalRotation.angle)) {
+      if (!hasDomEditRotationChanged(g.actualRotation, finalAngle)) {
         restoreRotation();
         endStudioManualEditGesture(sel.element, g.manualEditDragToken);
         return;
       }
-      // Hold the final angle while the commit lands.
-      applyRotationDraft(sel.element, finalRotation.angle, g.plainRotation);
-      const commit = { ...finalRotation, plain: g.plainRotation };
+      applyRotationDraft(sel.element, finalAngle, g.plainRotation);
+      const commit = { angle: finalAngle, plain: g.plainRotation };
       const edit = beginStudioPendingEdit(elementLookRevert(sel.element, g.initialLook));
       const saved = Promise.resolve(edit.adopt(() => opts.onRotationCommitRef.current(sel, commit)))
         .then((result) => trackPreviewEditResult("rotate", "drag", result))
@@ -454,13 +353,10 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
           )
             restoreRotation();
         })
-        .finally(() => endStudioManualEditGesture(sel.element, g.manualEditDragToken));
+        .finally(() => endRotationGestureIfCurrent(sel.element, g.manualEditDragToken));
       edit.settle(saved);
     } else if (g.kind === "drag") {
-      // A moved drag (taps returned earlier) must not let the release click
-      // re-select whatever now sits under the pointer — dropping over a
-      // higher-z element should keep the dragged element selected, not select
-      // the drop target. Mirrors the resize branch below.
+      // A release over another layer must keep this dragged layer selected.
       opts.suppressNextBoxClickRef.current = true;
       const dx = g.lastSnappedDx ?? e.clientX - g.startX;
       const dy = g.lastSnappedDy ?? e.clientY - g.startY;
@@ -470,19 +366,18 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
       const finalOffset = applyManualOffsetDragCommit(g.pathOffsetMember, dx, dy);
       const nextBoxLeft = g.originLeft + dx;
       const nextBoxTop = g.originTop + dy;
-      setDraftOverlayRect({
-        left: nextBoxLeft,
-        top: nextBoxTop,
-        width: g.originWidth,
-        height: g.originHeight,
-        editScaleX: g.editScaleX,
-        editScaleY: g.editScaleY,
-        angle: g.actualRotation,
-      });
-      if (box) {
-        box.style.left = `${nextBoxLeft}px`;
-        box.style.top = `${nextBoxTop}px`;
-      }
+      setDraftOverlayRect(
+        {
+          left: nextBoxLeft,
+          top: nextBoxTop,
+          width: g.originWidth,
+          height: g.originHeight,
+          editScaleX: g.editScaleX,
+          editScaleY: g.editScaleY,
+          angle: g.actualRotation,
+        },
+        true,
+      );
       const member = g.pathOffsetMember;
       const edit = beginStudioPendingEdit(manualOffsetMoveRevert([member]));
       const saved = Promise.resolve(
@@ -508,13 +403,8 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
     } else {
       opts.suppressNextBoxClickRef.current = true;
       const finalSize = readStudioBoxSize(sel.element);
-      applyStudioBoxSize(sel.element, finalSize);
-      // Anchored corner resize (NW/NE/SW) also moved the element to keep the
-      // center planted. Land the size AND the anchor offset in a SINGLE
-      // box-size commit (one persist, one undo entry). The prior two-commit
-      // sequence re-stamped the element from source after the size-only persist
-      // but before the offset persist landed — that one frame (new size, old
-      // offset) was the release "jump". SE has no anchor member → size only.
+      applyStudioBoxSize(sel.element, finalSize, g.startLayout);
+      // Save size and center-preserving offset together under one undo entry.
       const member = g.pathOffsetMember;
       const anchor = g.lastResizeAnchor;
       const finalOffset =
@@ -547,15 +437,21 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
         })
         .finally(() => {
           if (member) endManualOffsetDragMembers([member]);
-          else endStudioManualEditGesture(sel.element, g.manualEditDragToken);
+          else endResizeWithoutMember(sel.element, g.manualEditDragToken);
         });
       edit.settle(saved);
       logResizeSettle(sel.element, "post-release");
     }
   };
 
+  /** `dropQueued`: released presses still waiting go too, as when the overlay leaves or turns read-only. */
   // fallow-ignore-next-line complexity
-  const clearPointerState = (selectionRef: RefObject<DomEditSelection | null>) => {
+  const clearPointerState = (
+    selectionRef: RefObject<DomEditSelection | null>,
+    dropQueued = false,
+  ) => {
+    if (dropQueued) endWaitingPress();
+    else endHeldPress();
     opts.snapGuidesRef.current = null;
     const groupG = opts.groupGestureRef.current;
     if (groupG) restoreGroupPathOffsets(groupG);
@@ -586,7 +482,15 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
     opts.blockedMoveRef.current = null;
     opts.groupGestureRef.current = null;
     opts.gestureRef.current = null;
-    opts.rafPausedRef.current = false;
+    releaseHolds();
+    opts.rafPausedRef.current = opts.waitingPressRef.current !== null;
+  };
+
+  const onLostPointerCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const waiting = opts.waitingPressRef.current;
+    // Pointerup releases capture normally; the queued edit still has to land.
+    if (waiting?.pointerId === e.pointerId && waiting.released) return;
+    clearPointerState(opts.selectionRef);
   };
 
   return {
@@ -595,6 +499,7 @@ export function createDomEditOverlayGestureHandlers(opts: UseDomEditOverlayGestu
     startBlockedMove,
     onPointerMove,
     onPointerUp,
+    onLostPointerCapture,
     clearPointerState,
   };
 }

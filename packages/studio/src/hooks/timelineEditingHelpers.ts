@@ -1,4 +1,3 @@
-import { isHtmlElement } from "@hyperframes/core/runtime/dom-realm";
 import { type TimelineElement, usePlayerStore } from "../player/store/playerStore";
 import { toAuthoredStart } from "../player/store/timelineElement";
 import {
@@ -6,29 +5,29 @@ import {
   findTagByTarget,
   readAttributeByTarget,
   readTagSnippetByTarget,
+  servedSource,
   type PatchOperation,
 } from "../utils/sourcePatcher";
 import {
   formatTimelineAttributeNumber,
   formatTimelineMediaOffset,
-  type TimelineStackingReorderIntent,
 } from "../player/components/timelineEditing";
-import { getElementZIndex } from "../player/lib/layerOrdering";
 import {
-  furthestClipEndFromSource,
-  getTimelineElementIdentity,
+  furthestClipEndFromDocument,
   playbackStartAttributeForElement,
   readPlaybackStartAttributes,
 } from "../player/lib/timelineElementHelpers";
 import { resolveTimelinePlaybackRate } from "../player/components/timelineGroupEditing";
 import {
+  editContextTarget,
   saveProjectFilesWithHistory,
   writeProjectFilesWithHistoryInQueue,
+  type EditContextTarget,
   type RecordEditInput,
 } from "../utils/studioFileHistory";
 import { serializeStudioFileMutations } from "../utils/studioFileMutationCoordinator";
-import type { TimelineZIndexReorderCommit } from "./useTimelineEditingTypes";
 import { setCompositionDurationToContent } from "../utils/timelineAssetDrop";
+import { rootCompositionDurationOf } from "../utils/rootDuration";
 import { readFileContent } from "./timelineTimingSync";
 import {
   findElementForSelection,
@@ -36,77 +35,6 @@ import {
 } from "../components/editor/domEditingElement";
 export { deleteSelectedKeyframes } from "./deleteSelectedKeyframes";
 export { readFileContent };
-/**
- * Resolve a timeline vertical move to a z-index stacking reorder and commit it
- * through the shared layers-panel reorder path. Reads live sibling z-index from
- * the preview DOM, remaps with the dup-preserving reorder math, and writes only
- * z-index (never data-track-index). No-op when the move isn't a reorder, the
- * dragged clip is audio (no visual layer to restack), or the live siblings can't
- * be resolved. Extracted from StudioApp's timeline hook to keep it under the
- * studio 600-LOC cap.
- */
-// fallow-ignore-next-line complexity
-export function applyTimelineStackingReorder(input: {
-  element: TimelineElement;
-  stackingReorder: TimelineStackingReorderIntent | null | undefined;
-  timelineElements: readonly TimelineElement[];
-  iframe: HTMLIFrameElement | null;
-  activeCompPath: string | null;
-  commit: TimelineZIndexReorderCommit | null | undefined;
-  coalesceKey?: string;
-}): Promise<void> {
-  // Audio has no visual stacking; a vertical drag on it must never write z-index.
-  if (input.element.tag === "audio") return Promise.resolve();
-  const intent = input.stackingReorder ?? null;
-  if (intent == null || intent.zIndexChanges.length === 0) return Promise.resolve();
-  // Resolve each change's live element from the change's OWN locator (the intent
-  // is self-contained), falling back to the top-level element list. Sub-comp
-  // children aren't in `timelineElements`, so a list-only lookup would miss them.
-  const siblingByKey = new Map(
-    input.timelineElements.map((el) => [getTimelineElementIdentity(el), el]),
-  );
-  const doc = input.iframe?.contentDocument ?? null;
-  const commitEntries: Array<{
-    element: HTMLElement;
-    zIndex: number;
-    id?: string;
-    selector?: string;
-    selectorIndex?: number;
-    sourceFile: string;
-    key: string;
-  }> = [];
-  for (const change of intent.zIndexChanges) {
-    const sibling = siblingByKey.get(change.key);
-    const domId = change.domId ?? sibling?.domId;
-    const selector = change.selector ?? sibling?.selector;
-    const selectorIndex = change.selectorIndex ?? sibling?.selectorIndex;
-    const sourceFile =
-      change.sourceFile ?? sibling?.sourceFile ?? input.activeCompPath ?? "index.html";
-    const element = doc
-      ? findElementForSelection(
-          doc,
-          { id: domId, selector, selectorIndex, sourceFile },
-          input.activeCompPath,
-        )
-      : null;
-    if (!isHtmlElement(element)) return Promise.resolve();
-    if (getElementZIndex(element) === change.zIndex) continue;
-    commitEntries.push({
-      element,
-      zIndex: change.zIndex,
-      id: domId ?? sibling?.id ?? change.key,
-      selector,
-      selectorIndex,
-      sourceFile,
-      key: change.key,
-    });
-  }
-  if (commitEntries.length === 0) return Promise.resolve();
-  // The durability report is for gesture-level callers (z→lane mirror); this
-  // lane-drag z-sync path has no dependent follow-up write — swallow it.
-  // Promise.resolve-wrapped: a commit implementation may return void.
-  return Promise.resolve(input.commit?.(commitEntries, input.coalesceKey)).then(() => undefined);
-}
 export function extendRootDurationIfNeeded(newEnd: number): boolean {
   const store = usePlayerStore.getState();
   if (newEnd <= store.duration) return false;
@@ -138,6 +66,12 @@ export function buildPatchTarget(element: {
   return null;
 }
 export type PatchTarget = NonNullable<ReturnType<typeof buildPatchTarget>>;
+
+/** A clip's entry in the history: how to find the element again, and the name the clip wears on the timeline. */
+function timelineEditTarget(path: string, element: TimelineElement): EditContextTarget | null {
+  const patchTarget = buildPatchTarget(element);
+  return patchTarget && editContextTarget(path, { ...patchTarget, label: element.label });
+}
 // The runtime re-reads data-start/data-duration from the DOM on each sync tick
 // (packages/core/src/runtime/init.ts:1324-1368), so attribute mutations here are
 // picked up automatically on the next frame without a rebind call.
@@ -148,7 +82,18 @@ export function findTimelineElementInIframe(
 ): Element | null {
   try {
     const doc = iframe?.contentDocument;
-    if (!doc) return null;
+    return doc ? findTimelineElementInDocument(doc, element, activeCompositionPath) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function findTimelineElementInDocument(
+  doc: Document,
+  element: TimelineElement,
+  activeCompositionPath: string | null,
+): Element | null {
+  try {
     if (element.kind === "composition" && element.compositionSrc) {
       return findElementForTimelineElement(doc, element, {
         activeCompositionPath,
@@ -170,32 +115,6 @@ export function findTimelineElementInIframe(
     return null;
   }
 }
-export function patchIframeDomTiming(
-  iframe: HTMLIFrameElement | null,
-  element: TimelineElement,
-  attrs: Array<[string, string]>,
-  activeCompositionPath: string | null = null,
-): void {
-  try {
-    const el = findTimelineElementInIframe(iframe, element, activeCompositionPath);
-    if (!el) return;
-    for (const [name, value] of attrs) el.setAttribute(name, value);
-  } catch {
-    // Cross-origin or mid-navigation — file save is enqueued; iframe patch is best-effort.
-  }
-}
-
-/** Takes deleted clips out of the live preview at once: until the reload lands, anything that re-reads the
- *  preview (composition enrichment) would otherwise put them back on the timeline. */
-export function removeIframeTimelineElements(
-  iframe: HTMLIFrameElement | null,
-  elements: TimelineElement[],
-  activeCompositionPath: string | null = null,
-): void {
-  for (const element of elements)
-    findTimelineElementInIframe(iframe, element, activeCompositionPath)?.remove();
-}
-
 // fallow-ignore-next-line complexity
 function resolveResizePlaybackStart(
   original: string,
@@ -235,7 +154,7 @@ export function applyTimelineMoveAttributes(
 ): string {
   if (!Number.isFinite(start) || !Number.isFinite(duration)) {
     console.warn(
-      `[Timeline] applyTimelineMoveAttributes: non-finite timing (start=${start}, duration=${duration}) — patch skipped`,
+      `[Timeline] applyTimelineMoveAttributes: non-finite timing (start=${start}, duration=${duration}). Patch skipped`,
     );
     return original;
   }
@@ -263,7 +182,22 @@ export function applyTimelineMoveAttributes(
 // Root data-duration follows the furthest clip end in the source; the store's durations are
 // truncated to the current length, so reading them would ratchet the duration down every edit.
 export function syncCompositionDurationToContent(source: string): string {
-  return setCompositionDurationToContent(source, furthestClipEndFromSource(source));
+  return syncCompositionDurationWithEnd(source).source;
+}
+
+/** The synced source and the clip end it was synced to, from one parse of the source. */
+export function syncCompositionDurationWithEnd(source: string): {
+  source: string;
+  contentEnd: number;
+} {
+  const doc = new DOMParser().parseFromString(source, "text/html");
+  const contentEnd = furthestClipEndFromDocument(doc);
+  const synced = setCompositionDurationToContent(
+    source,
+    contentEnd,
+    rootCompositionDurationOf(doc),
+  );
+  return { source: synced, contentEnd };
 }
 
 export function buildTimelineMoveTimingPatch(
@@ -334,18 +268,18 @@ export async function persistTimelineEdit(input: PersistTimelineEditInput): Prom
     throw new Error(`Timeline element ${input.element.id} is missing a patchable target`);
   }
 
-  input.pendingTimelineEditPathRef.current.add(targetPath);
   await saveProjectFilesWithHistory({
     projectId: input.projectId,
     label: input.label,
+    targets: [editContextTarget(targetPath, { ...patchTarget, label: input.element.label })],
     coalesceKey: input.coalesceKey,
     coalesceMs: input.coalesceMs,
     files: {
       [targetPath]: (current) => {
-        const patched = input.buildPatches(current, patchTarget);
-        if (patched === current) {
-          throw new Error(`Unable to patch timeline element ${input.element.id} in ${targetPath}`);
-        }
+        const patched = patchTimelineChangesInSource(current, targetPath, [
+          { element: input.element, buildPatches: input.buildPatches },
+        ]);
+        if (patched !== current) input.pendingTimelineEditPathRef.current.add(targetPath);
         return patched;
       },
     },
@@ -371,6 +305,20 @@ export function operationChanges(
   }));
 }
 
+const RENAMED_MOUNT = /__hf\d+"?\]?$/;
+const lookup = (value: string, kind: string) =>
+  RENAMED_MOUNT.test(value) ? `runtime-renamed ${kind}` : kind;
+const selectorLookup = (selector: string) =>
+  selector.startsWith("[data-composition-id=")
+    ? lookup(selector, "composition id")
+    : /^\.[\w-]+$/.test(selector) && "class";
+
+function missedLookups(element: Pick<TimelineElement, "sourceFile">, target: PatchTarget): string {
+  const kinds = [target.hfId && "hf-id", target.id && lookup(target.id, "id")];
+  const by = [...kinds, target.selector && selectorLookup(target.selector)].filter(Boolean);
+  return `by ${by.join(", ") || "nothing"}; ${element.sourceFile ? "file from the clip" : "no file on the clip"}`;
+}
+
 /** Patches each change into `source`, failing loudly on a target the file does not hold. */
 export function patchTimelineChangesInSource(
   source: string,
@@ -381,9 +329,12 @@ export function patchTimelineChangesInSource(
   for (const { element, buildPatches } of changes) {
     const target = buildPatchTarget(element);
     if (!target) throw new Error(`Timeline element ${element.id} is missing a patchable target`);
+    current = servedSource(current, target);
     // Resolve first: a member already at its target values patches to the same string, a missing one must throw.
     if (!findTagByTarget(current, target)) {
-      throw new Error(`Unable to patch timeline element ${element.id} in ${targetPath}`);
+      throw new Error(
+        `Unable to patch timeline element ${element.id} in ${targetPath} (${missedLookups(element, target)})`,
+      );
     }
     current = buildPatches(current, target);
   }
@@ -425,6 +376,10 @@ export async function persistTimelineBatchEdit(
   await saveProjectFilesWithHistory({
     projectId: input.projectId,
     label: input.label,
+    targets: input.changes.flatMap((change) => {
+      const path = change.element.sourceFile || input.activeCompPath || "index.html";
+      return timelineEditTarget(path, change.element) ?? [];
+    }),
     coalesceKey: input.coalesceKey,
     coalesceMs: input.coalesceMs,
     files: Object.fromEntries([...changesByPath.keys()].map((path) => [path, buildFile(path)])),

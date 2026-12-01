@@ -70,7 +70,7 @@ try {
       page.evaluate((n, i) => window.__undoPool.call(n, i), name, input),
       sleep(20_000).then(() => {
         const waiting = [...requests.values()].filter(
-          (r) => !r.headers && !r.done && r.type !== "Media",
+          (r) => !r.headers && !r.done && r.type !== "Media" && !pinUrls.has(r.url),
         );
         throw new Error(
           `${name} did not answer in 20 s; ${pinnedMedia()} media responses open, Studio requests with no ` +
@@ -107,23 +107,63 @@ try {
   cdp.on("Network.loadingFailed", finish);
   // A socket is held by a response whose body is still being read.
   // Chrome gives a host six sockets. Under the CLI the /api/events stream holds one, so five videos fill the rest;
-  // Vite's dev server sends live updates over its HMR WebSocket instead of SSE, so there all six must be videos.
+  // Vite's dev server sends live updates over its HMR WebSocket instead of SSE, so there all six must be media.
   const pinnedNeeded = () =>
     [...requests.values()].some((r) => r.type === "EventSource" && !r.done) ? 5 : 6;
+  const pinUrls = new Set();
   const pinnedMedia = () =>
-    [...requests.values()].filter((r) => r.type === "Media" && r.headers && !r.done).length;
+    [...requests.values()].filter(
+      (r) => (r.type === "Media" || pinUrls.has(r.url)) && r.headers && !r.done,
+    ).length;
 
   await page.goto(STUDIO_URL, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__undoPool?.has("studio_seek"), { timeout: 90_000 });
   await until(async () => (await call("studio_seek", { time: 1 }).catch(() => null))?.ok, 30_000);
-  const look = await call("studio_look", { limit: 50 });
-  const target = (look.elements ?? []).find((element) => element.label === "Target");
+  let look = null;
+  await until(async () => {
+    look = await call("studio_look", { limit: 50 }).catch(() => null);
+    return look?.sceneStatus === "ready";
+  }, 30_000);
+  const target = (look?.elements ?? []).find((element) => element.label === "Target");
   if (!target)
     throw new Error(`studio_look found no #target: ${JSON.stringify(look).slice(0, 400)}`);
+  // Chrome cancels a paused video's request about 15 s after its last use, so on a slow runner the videos stopped
+  // pinning between rounds. An unread fetch per video, sent with cookies as the videos are, never idles out.
+  const findVideos = async () => {
+    for (const frame of page.frames()) {
+      const srcs = await frame
+        .$$eval("video", (videos) => videos.map((v) => v.currentSrc))
+        .catch(() => []);
+      // The marker keeps Studio's own fetches of the same file out of the count.
+      srcs
+        .filter(Boolean)
+        .forEach((src) => pinUrls.add(`${src}${src.includes("?") ? "&" : "?"}pin`));
+    }
+    return pinUrls.size >= VIDEOS;
+  };
+  if (!(await until(findVideos, 10_000)))
+    throw new Error(`found ${pinUrls.size} of the fixture's ${VIDEOS} videos`);
+  await page.evaluate(
+    (urls) => {
+      window.__pins = urls.map((url) => fetch(url, { cache: "no-store" }));
+    },
+    [...pinUrls],
+  );
 
   const colors = ["#ff0000", "#00ff00", "#0000ff", "#ff00ff", "#00ffff"];
+  // What the preview paints for #target: an undo must show the edit taken back, not only write the file.
+  const previewColor = async () => {
+    for (const frame of page.frames()) {
+      const color = await frame
+        .$eval("#target", (el) => getComputedStyle(el).backgroundColor)
+        .catch(() => null);
+      if (color) return color;
+    }
+    return null;
+  };
   for (let round = 0; round < ROUNDS; round++) {
     const before = readIndex();
+    const shownBefore = await previewColor();
     await call("studio_set_style", {
       handle: target.handle,
       styles: { backgroundColor: colors[round % colors.length] },
@@ -152,10 +192,12 @@ try {
     await until(() => step()?.done, 15_000);
     const undo = step();
     const reverted = await until(() => readIndex() === before, 5_000);
+    const repainted = await until(async () => (await previewColor()) === shownBefore, 3_000);
     const stallMs = undo?.timing ? Math.round(undo.timing.sendStart) : null;
-    rounds.push({ round, pinned, stallMs, reverted });
-    // Round 0 is exempt until the fix for the first undo of a GSAP-free film, which takes back only part, lands.
-    if (!reverted && round > 0) failures.push(`round ${round}: the undo did not restore the file`);
+    rounds.push({ round, pinned, stallMs, reverted, repainted });
+    if (!reverted) failures.push(`round ${round}: the undo did not restore the file`);
+    if (!repainted)
+      failures.push(`round ${round}: the preview still showed the edit 3 s after the undo`);
     if (stallMs == null)
       failures.push(`round ${round}: the undo's POST history/step never answered`);
     else if (stallMs > STALL_LIMIT_MS)

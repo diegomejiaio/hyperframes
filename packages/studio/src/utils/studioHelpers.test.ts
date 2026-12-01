@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { keyHint } from "../player/components/studioShortcuts";
 import {
+  deletedNotice,
   historyTooltipLabel,
   findMatchingTimelineElementId,
   findTimelineIdByAncestor,
   resolveAssetHasAudio,
+  resolveDroppedAssetDuration,
   resolveDroppedAssetDimensions,
   resolveElementTrack,
   resolveTimelineIdForSelection,
@@ -16,6 +19,15 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("deletedNotice", () => {
+  it("names what went and the undo key, as the ripple toast does", () => {
+    const undo = keyHint("undo");
+    expect(deletedNotice("Title", 1)).toBe(`Deleted Title. Undo (${undo}) restores it.`);
+    expect(deletedNotice("3 clips", 3)).toBe(`Deleted 3 clips. Undo (${undo}) restores them.`);
+    expect(undo).not.toBe("");
+  });
 });
 
 describe("resolveTimelineSelectionSeekTime", () => {
@@ -42,13 +54,21 @@ describe("findMatchingTimelineElementId", () => {
 
   it("matches a top-level element by domId + sourceFile", () => {
     const els = [el({ id: "s1", domId: "s1", sourceFile: "index.html" })];
-    expect(findMatchingTimelineElementId({ id: "s1", sourceFile: "index.html" }, els)).toBe("s1");
+    expect(
+      findMatchingTimelineElementId(
+        { id: "s1", sourceFile: "index.html", isCompositionHost: false },
+        els,
+      ),
+    ).toBe("s1");
   });
 
   it("matches by hfId when the selection has no domId, so an element with no authored id can still be found", () => {
     const els = [el({ id: "hf-1", domId: undefined, hfId: "hf-1", sourceFile: "index.html" })];
     expect(
-      findMatchingTimelineElementId({ id: undefined, hfId: "hf-1", sourceFile: "index.html" }, els),
+      findMatchingTimelineElementId(
+        { id: undefined, hfId: "hf-1", sourceFile: "index.html", isCompositionHost: false },
+        els,
+      ),
     ).toBe("hf-1");
   });
 
@@ -56,14 +76,19 @@ describe("findMatchingTimelineElementId", () => {
     const els = [el({ id: "s3", domId: "s3", sourceFile: "index.html" })];
     expect(
       findMatchingTimelineElementId(
-        { id: "stat-3", sourceFile: "compositions/stats-panel.html" },
+        { id: "stat-3", sourceFile: "compositions/stats-panel.html", isCompositionHost: false },
         els,
       ),
     ).toBe("compositions/stats-panel.html#stat-3");
   });
 
   it("returns null for an unmatched element in index.html", () => {
-    expect(findMatchingTimelineElementId({ id: "ghost", sourceFile: "index.html" }, [])).toBe(null);
+    expect(
+      findMatchingTimelineElementId(
+        { id: "ghost", sourceFile: "index.html", isCompositionHost: false },
+        [],
+      ),
+    ).toBe(null);
   });
 
   it("resolves the correct repeated composition host by domId, not the first host sharing the same compositionSrc", () => {
@@ -210,6 +235,28 @@ describe("resolveDroppedAssetDimensions", () => {
   });
 });
 
+describe("dropped asset probes", () => {
+  const NAME = "assets/50% off #1?'s take.mp4";
+  const URL = "/api/projects/demo/preview/assets/50%25%20off%20%231%3F%27s%20take.mp4";
+
+  it("probe a dropped file's length and size at its own URL", async () => {
+    vi.useFakeTimers();
+    const probes: HTMLVideoElement[] = [];
+    const createElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation((tagName, options) => {
+      const el = createElement(tagName, options);
+      if (tagName === "video") probes.push(el as HTMLVideoElement);
+      return el;
+    });
+
+    const duration = resolveDroppedAssetDuration("demo", NAME, "video");
+    const size = resolveDroppedAssetDimensions("demo", NAME, "video");
+    expect(probes.map((probe) => probe.getAttribute("src"))).toEqual([URL, URL]);
+    await vi.advanceTimersByTimeAsync(3000);
+    await Promise.all([duration, size]);
+  });
+});
+
 describe("resolveElementTrack", () => {
   it("rounds an authored track", () => {
     expect(resolveElementTrack({ authoredTrack: 2.4, track: 0 })).toBe(2);
@@ -224,16 +271,16 @@ describe("historyTooltipLabel", () => {
   // A disabled control gets no pointer events, so its tooltip cannot be opened
   // to read. The wording is checked here instead of through the DOM.
   it("names the action that would be undone", () => {
-    expect(historyTooltipLabel("undo", "Move layer")).toMatch(/^Undo Move layer \(.+\)$/);
+    expect(historyTooltipLabel("undo", "Move layer")).toBe("Undo Move layer");
   });
 
   it("names the action that would be redone", () => {
-    expect(historyTooltipLabel("redo", "Move layer")).toMatch(/^Redo Move layer \(.+\)$/);
+    expect(historyTooltipLabel("redo", "Move layer")).toBe("Redo Move layer");
   });
 
-  it("keeps the shortcut when the history is empty", () => {
-    expect(historyTooltipLabel("undo", undefined)).toMatch(/^Undo \(.+\)$/);
-    expect(historyTooltipLabel("redo", null)).toMatch(/^Redo \(.+\)$/);
+  it("is just the verb when the history is empty", () => {
+    expect(historyTooltipLabel("undo", undefined)).toBe("Undo");
+    expect(historyTooltipLabel("redo", null)).toBe("Redo");
   });
 });
 

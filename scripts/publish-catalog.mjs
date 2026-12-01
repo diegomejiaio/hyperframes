@@ -2,16 +2,21 @@ import { execFileSync } from "node:child_process";
 import {
   closeSync,
   constants,
+  copyFileSync,
   fstatSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { GENERATED_CATALOG_PATHS } from "./catalog-generated-paths.mjs";
+import { VECTORS, vectorsAgree } from "./catalog-vectors.mjs";
 
 const BRANCH = "bot/catalog-publish";
 const TITLE = "chore(catalog): publish generated catalog";
@@ -96,16 +101,22 @@ export function commitBatches(changes) {
   return batches.filter((entry) => entry.additions.length + entry.deletions.length > 0);
 }
 
-function api(endpoint, method = "GET", body, jq) {
+function api(endpoint, method = "GET", body, jq, token) {
   const args = ["api", endpoint, "--method", method];
   if (body !== undefined) args.push("--input", "-");
   if (jq) args.push("--jq", jq);
   return execFileSync("gh", args, {
     input: body === undefined ? undefined : JSON.stringify(body),
     encoding: "utf8",
+    env: token === undefined ? undefined : { ...process.env, GH_TOKEN: token },
     maxBuffer: 16 * 1024 * 1024,
     timeout: 60_000,
   }).trim();
+}
+
+// PR writes go through the app token: GITHUB_TOKEN can open a PR only while Actions may also approve them.
+function prApi(endpoint, method, body) {
+  return api(endpoint, method, body, undefined, process.env.CATALOG_PR_TOKEN);
 }
 
 function commitOid(value) {
@@ -177,12 +188,12 @@ function openPublishPr(repository, base) {
   const body =
     `Generated catalog snapshot from ${base}.\n\n` +
     "Item sources are reviewed in their own PRs. This PR publishes the registry index, search vectors, docs pages, payloads and navigation together.\n\n" +
-    "Required workflows are dispatched on this snapshot. Review and merge after checks pass. Publication uses GITHUB_TOKEN and GitHub-signed API commits; branch protection remains in effect.";
+    "Required workflows are dispatched on this snapshot. Review and merge after checks pass. Commits are GitHub-signed API commits; branch protection remains in effect.";
   if (number !== undefined) {
     if (api(`${endpoint}/${number}`, "GET", undefined, ".body") !== body)
-      api(`${endpoint}/${number}`, "PATCH", { title: TITLE, body });
+      prApi(`${endpoint}/${number}`, "PATCH", { title: TITLE, body });
   } else {
-    api(endpoint, "POST", { title: TITLE, body, head: BRANCH, base: "main" });
+    prApi(endpoint, "POST", { title: TITLE, body, head: BRANCH, base: "main" });
   }
 }
 
@@ -225,13 +236,19 @@ function actionEnvironment() {
   const { GITHUB_REPOSITORY: repository = "", GITHUB_RUN_ID: run = "" } = process.env;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^\d+$/.test(run))
     throw new Error("Run publication in GitHub Actions.");
+  if (!process.env.CATALOG_PR_TOKEN)
+    throw new Error("CATALOG_PR_TOKEN must hold the app token that opens the publish PR.");
   return { repository, run, endpoint: `repos/${repository}/git` };
 }
+
+class MainAdvanced extends Error {}
 
 function assertCurrentMain(endpoint, base) {
   const current = commitOid(api(`${endpoint}/ref/heads/main`, "GET", undefined, ".object.sha"));
   if (current !== base)
-    throw new Error("Main advanced during publication; the next push run will regenerate it.");
+    throw new MainAdvanced(
+      "Main advanced during publication; the next push run will regenerate it.",
+    );
 }
 
 function updateStandingBranch(endpoint, exists, head) {
@@ -244,18 +261,63 @@ function clearObsoletePublication(repository, base, exists) {
   const number = openPublishPrNumber(repository);
   assertCurrentMain(endpoint, base);
   if (number !== undefined)
-    api(`repos/${repository}/pulls/${number}`, "PATCH", { state: "closed" });
+    prApi(`repos/${repository}/pulls/${number}`, "PATCH", { state: "closed" });
   if (exists) updateStandingBranch(endpoint, true, base);
   console.log("No unpublished catalog changes; obsolete publication cleared.");
 }
 
-function snapshotMatches(root, endpoint, exists) {
-  if (!exists) return false;
-  const previous = commitOid(
-    api(`${endpoint}/ref/heads/${BRANCH}`, "GET", undefined, ".object.sha"),
+// The base of the published snapshot while it still matches what main generates: rewriting the branch for an
+// unrelated main push would dismiss its approval.
+function keptSnapshotBase(root, exists) {
+  if (!exists) return undefined;
+  git(root, ["fetch", "-q", "--no-tags", "origin", BRANCH]);
+  const published = git(root, ["rev-parse", "FETCH_HEAD"]);
+  const forkPoint = git(root, ["merge-base", published, "HEAD"]);
+  const current = onlyGeneratedSince(root, forkPoint, published) && sameGenerated(root, published);
+  return current ? forkPoint : undefined;
+}
+
+// Main edited no generated file since the fork, and the branch carries nothing else.
+function onlyGeneratedSince(root, forkPoint, published) {
+  const elsewhere = GENERATED_CATALOG_PATHS.map((path) => `:(exclude)${path}`);
+  return (
+    !git(root, ["diff", "--name-only", forkPoint, "HEAD", "--", ...GENERATED_CATALOG_PATHS]) &&
+    !git(root, ["diff", "--name-only", forkPoint, published, "--", ".", ...elsewhere])
   );
-  const tree = commitOid(api(`${endpoint}/commits/${previous}`, "GET", undefined, ".tree.sha"));
-  return tree === catalogTree(root);
+}
+
+function sameGenerated(root, published) {
+  const generated = catalogTree(root);
+  const changes = git(root, [
+    "diff",
+    "--name-status",
+    "--no-renames",
+    "-z",
+    published,
+    generated,
+    "--",
+    ...GENERATED_CATALOG_PATHS,
+  ])
+    .split("\0")
+    .filter(Boolean);
+  const pairs = Array.from({ length: changes.length / 2 }, (_, i) =>
+    changes.slice(2 * i, 2 * i + 2),
+  );
+  return pairs.every(
+    ([status, path]) =>
+      status === "M" && VECTORS.test(path) && sameVectors(root, published, generated, path),
+  );
+}
+
+function sameVectors(root, published, generated, path) {
+  const blob = (tree, file) =>
+    execFileSync("git", ["cat-file", "blob", `${tree}:${file}`], {
+      cwd: root,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  const meta = path.replace(/\.bin$/, ".json");
+  const { dimensions } = JSON.parse(blob(generated, meta).toString("utf8"));
+  return vectorsAgree(blob(published, path), blob(generated, path), dimensions);
 }
 
 function cleanStagingBranch(endpoint, staging, errors) {
@@ -288,6 +350,15 @@ function publishSnapshot(context, base, exists, batches) {
 }
 
 export function publish(root) {
+  try {
+    publishMain(root);
+  } catch (error) {
+    if (!(error instanceof MainAdvanced)) throw error;
+    console.log(`::notice::${error.message}`);
+  }
+}
+
+function publishMain(root) {
   const base = commitOid(git(root, ["rev-parse", "HEAD"]));
   const changes = catalogChanges(root, base);
   const batches = commitBatches(changes);
@@ -302,9 +373,10 @@ export function publish(root) {
     "\n",
   );
   const exists = refs.includes(`refs/heads/${BRANCH}`);
-  if (batches.length === 0) return clearObsoletePublication(repository, base, exists);
-  if (snapshotMatches(root, endpoint, exists)) {
-    openPublishPr(repository, base);
+  if (sameGenerated(root, base)) return clearObsoletePublication(repository, base, exists);
+  const kept = keptSnapshotBase(root, exists);
+  if (kept) {
+    openPublishPr(repository, kept);
     dispatchPublishChecks(repository);
     console.log("Standing catalog PR already contains this snapshot.");
     return;
@@ -312,6 +384,47 @@ export function publish(root) {
   publishSnapshot(context, base, exists, batches);
 }
 
+// The build job ran installed code, so its output is data: only regular files under the generated paths cross over.
+export function copyGeneratedCatalog(from, to) {
+  for (const path of GENERATED_CATALOG_PATHS) {
+    rmSync(join(to, path), { recursive: true, force: true });
+    copyRegularFiles(join(from, path), join(to, path));
+  }
+}
+
+function copyRegularFiles(source, target) {
+  let stat;
+  try {
+    stat = lstatSync(source);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  if (stat.isDirectory()) {
+    for (const name of readdirSync(source))
+      copyRegularFiles(join(source, name), join(target, name));
+    return;
+  }
+  if (!stat.isFile()) throw new Error(`Generated artifact must be a regular file: ${source}`);
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(source, target);
+}
+
+function optionValue(name) {
+  const index = process.argv.indexOf(name);
+  if (index === -1) return undefined;
+  const value = process.argv[index + 1];
+  if (!value) throw new Error(`${name} needs a folder.`);
+  return resolve(value);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  publish(fileURLToPath(new URL("..", import.meta.url)));
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const stage = optionValue("--stage");
+  const from = optionValue("--from");
+  if (stage) copyGeneratedCatalog(root, stage);
+  else {
+    if (from) copyGeneratedCatalog(from, root);
+    publish(root);
+  }
 }

@@ -10,11 +10,12 @@ import { mountReactHarness } from "./domSelectionTestHarness";
 import type { CommitMutationOptions } from "./gsapScriptCommitTypes";
 import { useGsapAwareEditing } from "./useGsapAwareEditing";
 import { useGestureCommit } from "./useGestureCommit";
+import { xAtTime } from "./gsapPlaybackTestHarness";
 
 vi.mock("../utils/studioTelemetry", () => ({ trackStudioEvent: vi.fn() }));
 
 const gestureRecording = vi.hoisted(() => ({
-  startRecording: vi.fn(),
+  startRecording: vi.fn(() => true),
   stopRecording: vi.fn(() => [
     { time: 0, properties: { x: 0, y: 0, opacity: 1 } },
     { time: 0.5, properties: { x: 50, y: 25, opacity: 0.5 } },
@@ -26,6 +27,22 @@ const gestureRecording = vi.hoisted(() => ({
   recordingDuration: 0,
   samplesRef: { current: [] },
   trailRef: { current: [] },
+}));
+
+const sealedFrame = vi.hoisted(() => ({
+  opaque: false,
+  answer: null as ((bases: unknown) => void) | null,
+}));
+vi.mock("../player/lib/previewChannel", async (load) => ({
+  ...(await load<typeof import("../player/lib/previewChannel")>()),
+  previewFrameOpaque: () => sealedFrame.opaque,
+}));
+vi.mock("../player/lib/previewElements", async (load) => ({
+  ...(await load<typeof import("../player/lib/previewElements")>()),
+  previewGestureBase: () =>
+    new Promise((resolve) => {
+      sealedFrame.answer = resolve;
+    }),
 }));
 
 vi.mock("./useGestureRecording", () => ({
@@ -54,6 +71,8 @@ Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 let cleanup: (() => void) | null = null;
 
 afterEach(() => {
+  sealedFrame.opaque = false;
+  sealedFrame.answer = null;
   cleanup?.();
   cleanup = null;
   usePlayerStore.getState().reset();
@@ -243,6 +262,94 @@ it.each([
   },
 );
 
+const FROM_0_TO_100 = [
+  { percentage: 0, properties: { x: 0 } },
+  { percentage: 100, properties: { x: 100 } },
+];
+
+function positionTween(
+  duration: number,
+  eases: { ease?: string; easeEach?: string } = {},
+  keyframes = FROM_0_TO_100,
+) {
+  return {
+    id: "card-position",
+    targetSelector: "#card",
+    propertyGroup: "position",
+    method: "to",
+    properties: { x: 0, y: 0 },
+    resolvedStart: 0,
+    position: 0,
+    duration,
+    ...(eases.ease ? { ease: eases.ease } : {}),
+    keyframes: {
+      ...(eases.easeEach ? { easeEach: eases.easeEach } : {}),
+      keyframes,
+    },
+  } as unknown as GsapAnimation;
+}
+
+/** Records the mocked 1 s gesture (x 0, 50, 100) from 0 s over `tween`; resolves to the merge mutation. */
+async function recordMergeInto(tween: GsapAnimation) {
+  const writer = vi.fn(
+    async (_mutation: Record<string, unknown>, options: CommitMutationOptions) => {
+      options.onResult?.({ ok: true, changed: true });
+    },
+  );
+  const hook = mountRecording(writer, [tween]);
+  act(() => hook().handleToggleRecording("button"));
+  await act(async () => {
+    hook().handleToggleRecording();
+    await vi.waitFor(() => expect(writer).toHaveBeenCalled());
+  });
+  expect(writer.mock.calls[0]![1]).toMatchObject({ label: "Gesture recording (merge)" });
+  return writer.mock.calls[0]![0] as unknown as Parameters<typeof xAtTime>[0] & {
+    type: string;
+    ease?: string;
+    easeEach?: string;
+  };
+}
+
+it("keeps the tween's eases when a recording merges into it", async () => {
+  const merge = await recordMergeInto(
+    positionTween(2, { ease: "back.out", easeEach: "power2.out" }),
+  );
+  expect(merge).toMatchObject({
+    type: "replace-with-keyframes",
+    ease: "back.out",
+    easeEach: "power2.out",
+  });
+  // Recorded segments the fitter left unset stay constant speed instead of taking easeEach.
+  expect(merge.keyframes.map((kf) => kf.ease)).toEqual([undefined, "none", "none", undefined]);
+});
+
+it("plays a recording merged into an eased tween at the times it was recorded", async () => {
+  const merge = await recordMergeInto(positionTween(3, { ease: "power2.out" }));
+  expect(xAtTime(merge, 0.5)).toBeCloseTo(50, 0);
+  expect(xAtTime(merge, 1)).toBeCloseTo(100, 0);
+});
+
+it("keeps recorded keyframes apart over the tail of a power4.out tween", async () => {
+  usePlayerStore.setState({ currentTime: 9 });
+  const merge = await recordMergeInto(positionTween(10, { ease: "power4.out" }));
+  expect(xAtTime(merge, 9.5)).toBeCloseTo(50, 0);
+});
+
+it("keeps a keyframe playing at 8.5 s when a recording covers 9-10 s of a power2.out tween", async () => {
+  usePlayerStore.setState({ currentTime: 9 });
+  const at8_5s = { percentage: 99.6625, properties: { x: 80 } };
+  const merge = await recordMergeInto(
+    positionTween(10, { ease: "power2.out" }, [FROM_0_TO_100[0]!, at8_5s, FROM_0_TO_100[1]!]),
+  );
+  expect(merge.keyframes).toContainEqual(at8_5s);
+  expect(xAtTime(merge, 8.5)).toBeCloseTo(80, 0);
+});
+
+it("writes merged keyframe percentages rounded, not as float noise", async () => {
+  const merge = await recordMergeInto(positionTween(3));
+  expect(merge.keyframes.map((kf) => kf.percentage)).toEqual([0, 16.667, 33.333, 100]);
+});
+
 it("keeps a pending recording isolated until its writer settles", async () => {
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -325,5 +432,53 @@ it("writes one recording to its original selection after selecting another sourc
     feature: "gesture_recording",
     surface: "preview",
     method: "keyboard",
+  });
+});
+
+describe("a sealed recording waiting for the frame's base", () => {
+  const BASE = [{ x: 0, y: 0, opacity: 1, scale: 1 }];
+  const sealedSelection = (id: string) => {
+    const element = document.createElement("div");
+    element.id = id;
+    return { ...makeSelection(element), handle: `0123456789abcdef:${id}` };
+  };
+  const answer = async () => {
+    await act(async () => {
+      sealedFrame.answer?.(BASE);
+      await Promise.resolve();
+    });
+  };
+
+  // fails without the fix: the reply started recording on the selection captured before it, even after the
+  // person picked another layer or the hook unmounted.
+  it("starts on the layer it was asked for once the frame answers", async () => {
+    sealedFrame.opaque = true;
+    const hook = mountRecording(vi.fn(async () => {}));
+    hook.select(sealedSelection("card"), []);
+    act(() => hook().handleToggleRecording());
+    expect(gestureRecording.startRecording).not.toHaveBeenCalled();
+    await answer();
+    expect(gestureRecording.startRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't start once another layer is selected before the frame answers", async () => {
+    sealedFrame.opaque = true;
+    const hook = mountRecording(vi.fn(async () => {}));
+    hook.select(sealedSelection("card"), []);
+    act(() => hook().handleToggleRecording());
+    hook.select(sealedSelection("other"), []);
+    await answer();
+    expect(gestureRecording.startRecording).not.toHaveBeenCalled();
+  });
+
+  it("doesn't start once Studio unmounts before the frame answers", async () => {
+    sealedFrame.opaque = true;
+    const hook = mountRecording(vi.fn(async () => {}));
+    hook.select(sealedSelection("card"), []);
+    act(() => hook().handleToggleRecording());
+    cleanup?.();
+    cleanup = null;
+    await answer();
+    expect(gestureRecording.startRecording).not.toHaveBeenCalled();
   });
 });

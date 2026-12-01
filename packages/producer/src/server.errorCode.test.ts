@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { extractSafeRenderErrorCode, extractSafeRenderErrorMetadata } from "./server.js";
-import { VideoExtractionStageError } from "./services/render/stages/extractVideosStage.js";
+import {
+  assertVideoExtractionSucceeded,
+  VideoExtractionStageError,
+} from "./services/render/stages/extractVideosStage.js";
+import { VariablesInvalidError, type ExtractionResult } from "@hyperframes/engine";
 import { AssetMediaTypeMismatchError } from "./services/assetMediaType.js";
 import { EncoderInterruptedError } from "./services/render/encoderInterruption.js";
+import { RenderStageStalledError } from "./services/render/observability.js";
+import { RenderQualityError } from "./services/renderOrchestrator.js";
 
 describe("extractSafeRenderErrorCode", () => {
   it("preserves allowlisted typed extraction codes", () => {
@@ -15,6 +21,27 @@ describe("extractSafeRenderErrorCode", () => {
 
     expect(extractSafeRenderErrorCode(deterministic)).toBe("VIDEO_SOURCE_UNRENDERABLE");
     expect(extractSafeRenderErrorCode(exhausted)).toBe("VIDEO_EXTRACTION_FAILED");
+  });
+
+  it("says what ffmpeg said about an unrenderable source, and never its raw diagnostic", () => {
+    const result = {
+      success: false,
+      extracted: [],
+      totalFramesExtracted: 0,
+      errors: [
+        {
+          videoId: "v1",
+          kind: "ffmpeg_failed",
+          retryable: false,
+          error: "FFmpeg exited with code 1: /Users/someone/My Clip.mp4: Invalid data",
+          ffmpegReason: "<path>: Invalid data found when processing input",
+        },
+      ],
+    } as unknown as ExtractionResult;
+    expect(() => assertVideoExtractionSucceeded(result)).toThrow(
+      "Video extraction failed for 1 source(s) [VIDEO_SOURCE_UNRENDERABLE; ffmpeg_failed=1]: ffmpeg said: <path>: Invalid data found when processing input",
+    );
+    expect(() => assertVideoExtractionSucceeded(result)).not.toThrow("someone");
   });
 
   it("accepts the same bounded structural code across wrapped module boundaries", () => {
@@ -45,6 +72,20 @@ describe("extractSafeRenderErrorCode", () => {
       retryable: true,
     });
     expect(error.message).not.toContain("private ffmpeg stderr");
+  });
+
+  it("transports the stalled-stage contract", () => {
+    const error = new RenderStageStalledError("capture_disk", 60_000, 12);
+    expect([error.code, error.owner, error.retryable]).toEqual([
+      "RENDER_STAGE_STALLED",
+      "system",
+      false,
+    ]);
+    expect(extractSafeRenderErrorMetadata(error)).toEqual({
+      errorCode: "RENDER_STAGE_STALLED",
+      errorOwner: "system",
+      retryable: false,
+    });
   });
 
   it("transports producer-authored public metadata without interpreting its schema", () => {
@@ -98,4 +139,44 @@ describe("extractSafeRenderErrorCode", () => {
       extractSafeRenderErrorCode(new Error("failed [VIDEO_SOURCE_UNRENDERABLE; secret=/tmp/x]")),
     ).toBeUndefined();
   });
+});
+
+describe("VARIABLES_INVALID", () => {
+  it("is transported with its owner, no retry and bounded issue metadata", () => {
+    const error = new VariablesInvalidError([{ kind: "undeclared", variableId: "titel" }]);
+    expect(extractSafeRenderErrorCode(error)).toBe("VARIABLES_INVALID");
+    expect(extractSafeRenderErrorMetadata(error)).toEqual({
+      errorCode: "VARIABLES_INVALID",
+      errorOwner: "user",
+      retryable: false,
+      errorMetadata: { issues: [{ kind: "undeclared", variableId: "titel" }], total: 1 },
+    });
+  });
+});
+
+describe("COMPOSITION_SCRIPT_FAILED", () => {
+  const scriptFailure = (scriptThrew?: boolean) =>
+    new RenderQualityError([
+      {
+        code: "sub_timeline_script_failure",
+        message: "TypeError at /tmp/job/index.html?token=secret",
+        stage: "capture-readiness",
+        details: scriptThrew === undefined ? {} : { scriptThrew },
+      },
+    ]);
+
+  it("is what both error responses send when the composition's own script threw, and nothing from its message", () => {
+    expect(extractSafeRenderErrorMetadata(scriptFailure(true))).toEqual({
+      errorCode: "COMPOSITION_SCRIPT_FAILED",
+      errorOwner: undefined,
+      retryable: undefined,
+    });
+  });
+
+  it.each([false, undefined])(
+    "is not sent when a script failed to load or the cause is not known (scriptThrew %s): another render can pass",
+    (scriptThrew) => {
+      expect(extractSafeRenderErrorMetadata(scriptFailure(scriptThrew))).toBeUndefined();
+    },
+  );
 });

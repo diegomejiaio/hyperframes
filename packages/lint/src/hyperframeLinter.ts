@@ -1,3 +1,4 @@
+import { htmlReadUnlikeBrowserFinding } from "./readableHtml.js";
 import type {
   HyperframeLintFinding,
   HyperframeLintResult,
@@ -19,6 +20,9 @@ import { textureRules } from "./rules/textures";
 import { fontRules } from "./rules/fonts";
 import { slideshowRules } from "./rules/slideshow";
 import { structureRules } from "./rules/structure";
+import { shaderRules } from "./rules/shaders";
+import { rootPathRules } from "./rules/rootPaths";
+import { layerRules } from "./rules/layers";
 
 // Rules are grouped by source module so a timing can be attributed to
 // something a human can act on. Individual rules stay anonymous: an
@@ -46,6 +50,9 @@ const RULE_GROUPS: ReadonlyArray<{
   { group: "fonts", rules: fontRules },
   { group: "slideshow", rules: slideshowRules },
   { group: "structure", rules: structureRules },
+  { group: "shaders", rules: shaderRules },
+  { group: "rootPaths", rules: rootPathRules },
+  { group: "layers", rules: layerRules },
 ];
 
 /**
@@ -74,6 +81,7 @@ function dedupeKeyFor(finding: HyperframeLintFinding): string {
     finding.selector || "",
     finding.elementId || "",
     finding.message,
+    ...(finding.code === "shader_unbounded_cosine_pow" ? [finding.line, finding.column] : []),
   ].join("|");
 }
 
@@ -130,12 +138,30 @@ export async function lintHyperframeHtml(
   options: HyperframeLinterOptions = {},
 ): Promise<HyperframeLintResult> {
   const startedAt = performance.now();
+  const refusal = htmlReadUnlikeBrowserFinding(html);
+  if (refusal) {
+    const finding = options.filePath ? { ...refusal, file: options.filePath } : refusal;
+    return {
+      ok: false,
+      errorCount: 1,
+      warningCount: 0,
+      infoCount: 0,
+      findings: [finding],
+      timings: {
+        totalMs: performance.now() - startedAt,
+        groupMs: {},
+        slowestRule: "",
+        slowestRuleMs: 0,
+      },
+    };
+  }
   const ctx = buildLintContext(html, options);
   const { findings: rawFindings, timings } = await runRules(ctx, options.filePath);
   const locate = createSourceLocator(html);
   const findings = rawFindings.map((finding) => {
     if (
       finding.line !== undefined ||
+      finding.code === "shader_unbounded_cosine_pow" ||
       finding.code === "invalid_inline_script_syntax" ||
       finding.code === "non_deterministic_code" ||
       [
