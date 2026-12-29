@@ -1,28 +1,39 @@
+import { terminalFailure } from "@hyperframes/core/terminal-text";
 import { randomUUID } from "node:crypto";
 import { readdirSync, renameSync, statSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isSafePath } from "../helpers/safePath.js";
 import {
   ID_PATH,
   isHistoryId,
+  isMountPointHere,
+  type ProjectRecord,
   readId,
   readIdOffThread,
   readRecord,
   readRecordOffThread,
   statOffThread,
 } from "./historyId.js";
+import { readLog, tookOnlyCopy } from "./historyLog.js";
 import {
   HistoryBusyError,
   readPlainFile,
   replaceOwnFile,
   takeHistoryOwnership,
 } from "./ownerLock.js";
+import {
+  freeDiskBytesAt,
+  lastUsedOffThread,
+  pruneHistoryToGlobalCap,
+  USE_MARKS,
+} from "./globalHistoryCap.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** A gone project's history stays this long after its last use, so a moved project reopened in time keeps it. */
 export const KEEP_GONE_PROJECT_HISTORY_MS = 14 * DAY_MS;
+export const LOW_DISK_FREE_BYTES = 5 * 1024 ** 3;
 const PRUNED_PREFIX = ".pruned-";
 const LAST_PRUNE_FILE = ".last-prune";
 
@@ -32,6 +43,8 @@ interface PruneOptions {
   dryRun?: boolean;
   /** Projects under this folder are scratch: their history goes as soon as they do. */
   tempDir?: string;
+  homeDir?: string;
+  freeBytes?: () => Promise<number | null>;
   /** One history that could not be checked or removed; the rest are still pruned. */
   onError?: (error: unknown) => void;
   /** Starts no further history after this long; the rest wait for the next run. */
@@ -85,19 +98,31 @@ async function pruneWithin(
     now = Date.now(),
     dryRun = false,
     tempDir = tmpdir(),
-    onError = (error) => console.warn("[history] could not prune a history:", error),
+    homeDir = homedir(),
+    freeBytes,
+    onError = (error) =>
+      console.warn("[history] could not prune a history:", terminalFailure(error)),
     budgetMs = Infinity,
     measure = true,
     stopped = () => false,
   }: PruneOptions & { measure?: boolean; stopped?: () => boolean },
 ): Promise<{ pruned: PrunedHistory[]; finished: boolean }> {
   const started = performance.now();
+  const free = await (freeBytes ? freeBytes() : freeDiskBytesAt(historyRoot));
+  const lowDisk = free !== null && free < LOW_DISK_FREE_BYTES;
   const names = namesIn(historyRoot);
   const pruned: PrunedHistory[] = [];
   for (const name of names) {
     if (stopped() || performance.now() - started >= budgetMs) return { pruned, finished: false };
     try {
-      const gone = await pruneEntry(historyRoot, name, { now, dryRun, tempDir, measure });
+      const gone = await pruneEntry(historyRoot, name, {
+        now,
+        dryRun,
+        tempDir,
+        homeDir,
+        lowDisk,
+        measure,
+      });
       if (gone) pruned.push(gone);
     } catch (error) {
       onError(error);
@@ -114,7 +139,14 @@ async function pruneEntry(historyRoot: string, name: string, run: PruneRun) {
   return isHistoryId(name) ? pruneOne(historyRoot, name, run) : null;
 }
 
-type PruneRun = { now: number; dryRun: boolean; tempDir: string; measure: boolean };
+type PruneRun = {
+  now: number;
+  dryRun: boolean;
+  tempDir: string;
+  homeDir: string;
+  lowDisk: boolean;
+  measure: boolean;
+};
 
 async function pruneOne(
   historyRoot: string,
@@ -122,7 +154,7 @@ async function pruneOne(
   run: PruneRun,
 ): Promise<PrunedHistory | null> {
   const home = join(historyRoot, id);
-  if ((await abandonedProject(home, id, run.now, run.tempDir)) === null) return null;
+  if ((await abandonedProject(home, id, run)) === null) return null;
   const release = await takeUnlessBusy(home);
   if (!release) return null;
   let taken: { projectDir: string; trash: string | null } | null;
@@ -154,55 +186,61 @@ async function takeUnlessBusy(home: string): Promise<(() => Promise<void>) | nul
   }
 }
 
-async function recheckAndMoveAway(
-  historyRoot: string,
-  id: string,
-  { now, dryRun, tempDir }: PruneRun,
-) {
+async function recheckAndMoveAway(historyRoot: string, id: string, run: PruneRun) {
   const home = join(historyRoot, id);
   // Re-read under the lock: an open that recorded this project again meanwhile keeps it.
-  const projectDir = await abandonedProject(home, id, now, tempDir);
+  const projectDir = await abandonedProject(home, id, run);
   if (projectDir === null) return null;
-  if (dryRun) return { projectDir, trash: null };
+  if (run.dryRun) return { projectDir, trash: null };
   // One rename takes the lock along, so an interrupted delete leaves a `.pruned-` folder the next run finishes.
   const trash = join(historyRoot, `${PRUNED_PREFIX}${id}-${randomUUID()}`);
   renameSync(home, trash);
   return { projectDir, trash };
 }
 
+async function holdsNoOnlyCopy(home: string): Promise<boolean> {
+  return readLog(join(home, "log.jsonl"), () => {}).then(
+    (log) => !log || !tookOnlyCopy(log, () => true),
+    () => false,
+  );
+}
+
 /** The folder a history was recorded for, when that project is gone; null while it may still need its history. Its
  * folder is read off the thread: a project not opened in weeks may sit on a slow, cloud or unmounted disk. */
-async function abandonedProject(
-  home: string,
-  id: string,
-  now: number,
-  tempDir: string,
-): Promise<string | null> {
+async function abandonedProject(home: string, id: string, run: PruneRun): Promise<string | null> {
   const record = await readRecordOffThread(home);
   const dir = record?.dir;
-  if (typeof dir !== "string") return null;
+  if (!record || typeof dir !== "string") return null;
   if (
-    now - (await lastUsedOffThread(home)) < KEEP_GONE_PROJECT_HISTORY_MS &&
-    !isSafePath(tempDir, dir)
+    !(run.lowDisk && (await holdsNoOnlyCopy(home))) &&
+    run.now - (await lastUsedOffThread(home)) < KEEP_GONE_PROJECT_HISTORY_MS &&
+    !isSafePath(run.tempDir, dir)
   )
     return null;
-  return (await projectGone(dir, id, record?.dev, tempDir)) ? dir : null;
+  return (await projectGone(dir, id, record, run)) ? dir : null;
 }
 
 async function projectGone(
   dir: string,
   id: string,
-  dev: unknown,
-  tempDir: string,
+  record: ProjectRecord,
+  run: PruneRun,
 ): Promise<boolean> {
-  if (!(await statOffThread(join(dir, ID_PATH)))) return diskStillHere(dir, dev, tempDir);
+  if (!(await statOffThread(join(dir, ID_PATH)))) return diskStillHere(dir, record, run);
   // An id file this version cannot read is refused, never replaced, so its history is still the project's.
   const there = await readIdOffThread(dir);
   return there !== null && there !== id;
 }
 
 /** A project without its id is gone only if the disk that held it is here: an unmounted drive or share keeps it. */
-async function diskStillHere(dir: string, dev: unknown, tempDir: string): Promise<boolean> {
+async function diskStillHere(
+  dir: string,
+  record: ProjectRecord,
+  { tempDir, homeDir }: PruneRun,
+): Promise<boolean> {
+  if (typeof record.mount === "string") {
+    return isMountPointHere(record.mount);
+  }
   let at = dir;
   let stat = await statOffThread(at);
   while (!stat) {
@@ -210,22 +248,39 @@ async function diskStillHere(dir: string, dev: unknown, tempDir: string): Promis
     at = dirname(at);
     stat = await statOffThread(at);
   }
-  if (typeof dev === "number") return stat.dev === dev;
+  if (typeof record.dev === "number") {
+    if (stat.dev === record.dev) return true;
+    if (at === dir) return false;
+    if (isSafePath(tempDir, dir)) return true;
+    return onHomeDisk(dir, at, stat.dev, homeDir);
+  }
   // Recorded before `dev`: a missing folder may sit on an unmounted disk, so only an emptied folder or temp counts.
   return at === dir || isSafePath(tempDir, at);
 }
 
-const USE_MARKS = ["project.json", "log.jsonl"];
+async function onHomeDisk(
+  dir: string,
+  ancestor: string,
+  ancestorDev: number,
+  homeDir: string,
+): Promise<boolean> {
+  if (dirname(homeDir) === homeDir || !isSafePath(homeDir, dir)) return false;
+  if ((await statOffThread(homeDir))?.dev !== ancestorDev) return false;
+  return hasEntriesOffThread(ancestor);
+}
+
+async function hasEntriesOffThread(dir: string): Promise<boolean> {
+  try {
+    return (await readdir(dir)).length > 0;
+  } catch {
+    return false;
+  }
+}
 
 function lastUsed(home: string): number {
   const mtime = (file: string) =>
     statSync(join(home, file), { throwIfNoEntry: false })?.mtimeMs ?? 0;
   return Math.max(...USE_MARKS.map(mtime));
-}
-
-async function lastUsedOffThread(home: string): Promise<number> {
-  const mtime = async (file: string) => (await statOffThread(join(home, file)))?.mtimeMs ?? 0;
-  return Math.max(...(await Promise.all(USE_MARKS.map(mtime))));
 }
 
 async function bytesIn(dir: string): Promise<number> {
@@ -270,9 +325,19 @@ export function pruneGoneProjectHistoriesDaily(
     })
     .then(async (recent) => {
       if (recent) return;
+      const started = performance.now();
       const run = { now, onError, budgetMs, measure: false, stopped: () => stopped };
       const { finished } = await pruneWithin(historyRoot, run);
-      if (finished) await replaceOwnFile(stamp, String(now));
+      if (!finished) return;
+      const left =
+        budgetMs === undefined ? Infinity : Math.max(0, budgetMs - (performance.now() - started));
+      const capped = await pruneHistoryToGlobalCap(historyRoot, {
+        now,
+        onError,
+        budgetMs: left,
+        stopped: () => stopped,
+      });
+      if (capped.finished) await replaceOwnFile(stamp, String(now));
     })
     .catch((error) => onError?.(error))
     .finally(forget);

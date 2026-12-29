@@ -11,7 +11,7 @@
 
 import { withSelectorIndexPass } from "../../utils/sourceScopedSelectorIndex";
 import { createTimelineDomNodeResolver, findClipElementById } from "../lib/timelineElementHelpers";
-import { usePlayerStore } from "../store/playerStore";
+import { liveTime, usePlayerStore } from "../store/playerStore";
 import type { TimelineElement, DomClipChild, SubCompositionHostState } from "../store/playerStore";
 import { resolveCssStackingContextId } from "@hyperframes/core/runtime/stacking-context";
 import { LOOP_INFLATED_TIMELINE_SECONDS } from "@hyperframes/core/runtime/composition-length";
@@ -30,11 +30,17 @@ import {
   normalizePreviewViewport,
 } from "../lib/timelineIframeHelpers";
 import { inspectStudioRuntimeMessage } from "../lib/runtimeProtocol";
-import { previewClipManifest, previewFrameOpaque } from "../lib/previewChannel";
+import { previewClipManifest, previewClipParents, previewFrameOpaque } from "../lib/previewChannel";
 
 /** Reject non-finite, non-positive, and absurdly large (loop-inflated) values. */
 export function sanitizeDurationSeconds(value: number): number {
   return Number.isFinite(value) && value > 0 && value < LOOP_INFLATED_TIMELINE_SECONDS ? value : 0;
+}
+
+/** A length the file itself declares: any finite positive value, however long. The cap above guards only lengths the
+ *  runtime computed, which a looping scene can inflate; a film that declares two hours or more is that long. */
+export function declaredDurationSeconds(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /**
@@ -78,6 +84,25 @@ export function clipTreeParentMap(win: Window | null): Map<string, string> {
   };
   walk(clipTree.roots);
   return parentMap;
+}
+
+/** When each video may come on screen: its own start, and that of every box around it. */
+export async function previewVideoStarts(iframe: HTMLIFrameElement): Promise<number[]> {
+  const win = iframe.contentWindow as IframeWindow | null;
+  const [manifest, parents] = previewFrameOpaque(iframe)
+    ? await Promise.all([previewClipManifest(iframe), previewClipParents(iframe)])
+    : [win?.__clipManifest, clipTreeParentMap(win)];
+  const clips = manifest?.clips ?? [];
+  const startOf = new Map(clips.map((clip) => [clip.id, clip.start]));
+  return clips
+    .filter((clip) => clip.tagName === "video")
+    .flatMap((clip) => {
+      // Two nested boxes may share an id, so the map can lead back to a box already seen.
+      const boxes = new Set<string>();
+      let box = parents.get(clip.id ?? "");
+      for (; box && !boxes.has(box); box = parents.get(box)) boxes.add(box);
+      return [clip.start, ...[...boxes].map((id) => startOf.get(id) ?? clip.start)];
+    });
 }
 
 /**
@@ -314,6 +339,13 @@ export function reseekPreviewAtTime(
   preview.seek(target);
 }
 
+/** A Play that began before the load step goes on from where the playhead got to, whichever page showed it. */
+export function resumesRunningPlay(pendingSeekRef: { current: number | null }): boolean {
+  const { isPlaying, requestedSeekTime } = usePlayerStore.getState();
+  if (isPlaying) pendingSeekRef.current ??= requestedSeekTime ?? liveTime.latest();
+  return isPlaying;
+}
+
 export function seekAdapterToRestorePoint(
   adapter: PlaybackAdapter,
   pendingSeekRef: { current: number | null },
@@ -337,8 +369,13 @@ export function seekAdapterToRestorePoint(
 export function syncAdapterDuration(
   adapter: PlaybackAdapter,
   setDuration: (d: number) => void,
+  declaredSeconds = 0,
 ): void {
-  const adapterDur = sanitizeDurationSeconds(adapter.getDuration());
+  const reported = adapter.getDuration();
+  const adapterDur =
+    reported > 0 && reported <= declaredDurationSeconds(declaredSeconds)
+      ? reported
+      : sanitizeDurationSeconds(reported);
   if (adapterDur > 0 && adapterDur !== usePlayerStore.getState().duration) {
     setDuration(adapterDur);
   }

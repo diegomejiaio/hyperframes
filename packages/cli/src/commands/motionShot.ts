@@ -12,14 +12,17 @@ import { launchWithPageNetwork } from "../browser/pageNetwork.js";
 // exactly what it's editing. All geometry + SVG live in ./motionShotLayout.ts
 // (pure, tested); this file only drives the browser and SAMPLES.
 
-import { statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { replaceFileAtomically } from "@hyperframes/core/atomic-file";
+import { projectCompositionFiles } from "../utils/mountedCompositions.js";
+import { sameFile } from "../utils/sameFile.js";
 import { makeOutputFolder } from "../utils/outputFolder.js";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { pageNavigationTimeoutMs } from "../utils/renderArgs.js";
 import { gotoWhenSent } from "../capture/navigateForCapture.js";
 import { resolveCompositionViewportFromHtml } from "../utils/compositionViewport.js";
 import { screenshotOnBlankPage } from "../utils/blankPageShot.js";
+import { rememberSavedFile } from "../utils/savedThisRun.js";
 import { waitForRuntimeReady } from "../capture/captureCompositionFrame.js";
 import {
   assertWebGpuAdapterAvailable,
@@ -44,26 +47,41 @@ export interface ShotRequest {
   selector: string;
 }
 
-function pathsReferToSameFile(firstPath: string, secondPath: string): boolean {
-  const first = resolve(firstPath);
-  const second = resolve(secondPath);
-  if (first === second) return true;
-  try {
-    const firstStat = statSync(first, { bigint: true });
-    const secondStat = statSync(second, { bigint: true });
-    return firstStat.dev === secondStat.dev && firstStat.ino === secondStat.ino;
-  } catch {
-    return false;
+function checkShotName(outPath: string): void {
+  if (/\.html?[. ]*$/i.test(outPath)) {
+    throw new Error(
+      `--shot output must not overwrite the composition source or use an HTML filename: ${outPath}. Choose a separate .png path.`,
+    );
   }
 }
 
-export function ensureShotOutputDir(outPath: string, sourcePath?: string): void {
-  if (sourcePath && pathsReferToSameFile(outPath, sourcePath)) {
-    throw new Error(
-      `--shot output must not overwrite the composition source: ${sourcePath}. Choose a separate .png path.`,
+export function ensureShotOutputDir(
+  outPath: string,
+  sourcePath?: string,
+  projectDir?: string,
+): void {
+  checkShotName(outPath);
+  if (sourcePath) {
+    const root = projectDir ?? dirname(sourcePath);
+    const sources = existsSync(outPath)
+      ? projectCompositionFiles(root, relative(root, sourcePath)).map((file) => resolve(root, file))
+      : [];
+    const conflict = (sources.length ? sources : [sourcePath]).find((file) =>
+      sameFile(outPath, file, false),
     );
+    if (conflict) {
+      throw new Error(
+        `--shot output must not overwrite the composition source: ${conflict}. Choose a separate .png path.`,
+      );
+    }
   }
   makeOutputFolder(dirname(outPath));
+}
+
+export function saveShot(outPath: string, png: Uint8Array): void {
+  checkShotName(outPath);
+  replaceFileAtomically(outPath, png);
+  rememberSavedFile(outPath);
 }
 
 /** Returned by the in-browser selector resolver: which animated selectors a
@@ -678,7 +696,7 @@ async function captureGhostOnionSkin(
   )) as string;
   const b64 = String(dataUrl).replace(/^data:image\/png;base64,/, "");
   if (!b64) throw new Error("ghost composite returned no data");
-  replaceFileAtomically(outPath, Buffer.from(b64, "base64"));
+  saveShot(outPath, Buffer.from(b64, "base64"));
   return outPath;
 }
 
@@ -734,7 +752,7 @@ async function captureRenderedSvgStrip(
   });
   const output = await screenshotOnBlankPage(page, (blank) => blank.setContent(markup));
   if (!output) throw new Error("screenshot returned no data");
-  replaceFileAtomically(outPath, Buffer.from(output, "base64"));
+  saveShot(outPath, Buffer.from(output, "base64"));
   return outPath;
 }
 
@@ -777,7 +795,7 @@ async function captureMarkerOnionSkin(
 
   const buf = await page.screenshot({ type: "png" });
   if (!buf) throw new Error("screenshot returned no data");
-  replaceFileAtomically(outPath, buf as Uint8Array);
+  saveShot(outPath, buf as Uint8Array);
   return outPath;
 }
 
@@ -789,7 +807,7 @@ export async function captureMotionPathShot(
   outPath: string,
   opts: ShotOptions = {},
 ): Promise<string> {
-  ensureShotOutputDir(outPath, resolve(projectDir, opts.entryFile ?? "index.html"));
+  ensureShotOutputDir(outPath, resolve(projectDir, opts.entryFile ?? "index.html"), projectDir);
   let requests = requestsIn;
   const samples = Math.max(1, Math.min(60, opts.samples ?? 9));
   const layout = opts.layout ?? "path";

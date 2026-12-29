@@ -8,6 +8,7 @@ export {
   previewAllowedHostsFromEnv,
 } from "./helpers/requestIdentity.js";
 export { carriesOAuthReturn, inertRefusal, refuseOAuthReturn } from "./helpers/inertRefusal.js";
+export { refusedFramePage } from "./helpers/previewErrorPage.js";
 export { MAX_UPLOAD_BYTES } from "./routes/files.js";
 export {
   createProjectSignature,
@@ -16,7 +17,7 @@ export {
   STUDIO_SIGNATURE_MANIFEST_PATHS,
 } from "./helpers/projectSignature.js";
 export { compositionsAffectedBy } from "./helpers/compositionInputs.js";
-export { affectsPreview } from "./helpers/previewReads.js";
+export { affectsPreview, previewAffected } from "./helpers/previewReads.js";
 export * from "./history/index.js";
 export { cleanupProxyCache } from "./helpers/proxyCache.js";
 export { CACHE_DIR_NAME as PROXY_CACHE_DIR_NAME } from "./helpers/proxyTranscoder.js";
@@ -39,6 +40,7 @@ export {
   patchElementInHtml,
   splitElementInHtml,
   splitElementInDocument,
+  trimElementInHtml,
   removeElementFromHtml,
   removeElementsFromDocument,
   findTargetElement,
@@ -54,8 +56,9 @@ export {
   type AppliedFileMutation,
   type FileMutationInput,
 } from "./helpers/applyFileMutations.js";
-export type { PreviewApiAdapter } from "./helpers/mediaProxyPreview.js";
+export type { PreviewApiAdapter, PreviewBuildStep } from "./helpers/mediaProxyPreview.js";
 export { PREVIEW_BUNDLE_OPTIONS } from "./routes/preview.js";
+export { PREVIEW_STREAM_HEADER } from "./helpers/streamPreviewShell.js";
 export { createPreviewDocumentStore } from "./helpers/previewDocumentStore.js";
 export { getMimeType, MIME_TYPES } from "./helpers/mime.js";
 export { decodeWellFormedEscapes, requestSubPath } from "./helpers/requestSubPath.js";
@@ -79,6 +82,7 @@ export {
 } from "./helpers/screenshotClip.js";
 export {
   thumbnailDeviceScaleFactor,
+  thumbnailLoadLimitMs,
   type ThumbnailOutputDimensions,
 } from "./helpers/thumbnailOutput.js";
 export {

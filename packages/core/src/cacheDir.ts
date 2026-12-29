@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -5,10 +6,13 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  rmdirSync,
+  statSync,
   type Stats,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { compareFiles } from "./fileId.js";
 
 const userCacheRoot = () => join(homedir(), ".cache", "hyperframes");
 
@@ -25,13 +29,25 @@ const anotherAccountCanWrite = (stat: Stats, uid: number, insideRoot: boolean) =
     (stat.mode & GROUP_OR_WORLD_WRITE) !== 0 &&
     (insideRoot || !stickyFolder(stat)));
 
-const lstatIfPresent = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+const absentOrUnderAFile = (error: unknown) =>
+  error instanceof Error &&
+  "code" in error &&
+  (error.code === "ENOENT" || error.code === "ENOTDIR");
+
+function lstatIfPresent(path: string): Stats | undefined {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (!absentOrUnderAFile(error)) throw error;
+    return undefined;
+  }
+}
 
 function resolvedPath(path: string): string {
   try {
     return realpathSync(path);
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    if (!absentOrUnderAFile(error)) throw error;
     const parent = dirname(path);
     return parent === path ? path : join(resolvedPath(parent), relative(parent, path));
   }
@@ -74,6 +90,37 @@ export function hyperframesCacheDir(...parts: string[]): string {
 
 export function namedCacheDir(...parts: string[]): string | undefined {
   return process.env["HYPERFRAMES_CACHE_DIR"] ? hyperframesCacheDir(...parts) : undefined;
+}
+
+const folderAt = (path: string) => {
+  try {
+    return statSync(path, { bigint: true });
+  } catch {
+    return undefined;
+  }
+};
+
+const canWriteByTrying = (folder: string) => {
+  const trial = join(folder, `trial-${randomUUID()}`);
+  try {
+    mkdirSync(trial, { recursive: true });
+    rmdirSync(trial);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export function renderWorkRoot(
+  platform: NodeJS.Platform = process.platform,
+  temp: string = tmpdir(),
+  localAppData: string | undefined = process.env["LOCALAPPDATA"],
+): string {
+  if (platform !== "win32" || !localAppData) return temp;
+  const used = folderAt(temp);
+  const isWindowsOwn = compareFiles(used, folderAt(join(localAppData, "Temp"))) === "same";
+  const work = join(localAppData, "hyperframes", "work");
+  return isWindowsOwn && canWriteByTrying(work) && folderAt(work)?.dev === used?.dev ? work : temp;
 }
 
 export function foreignWritablePath(path: string, root: string): string | undefined {

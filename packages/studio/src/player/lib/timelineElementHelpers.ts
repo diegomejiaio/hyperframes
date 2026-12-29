@@ -9,6 +9,7 @@
 
 import type { TimelineElement } from "../store/playerStore";
 import { readTimelineText } from "./timelineText";
+import { indexTimelineNodes, matchTimelineNode, nodeMatchesClipTag } from "./timelineNodeIndex";
 import type { ClipManifestClip } from "./playbackTypes";
 import {
   previewElementFinder,
@@ -25,7 +26,7 @@ import { isHtmlElement, isImageElement, isMediaElement } from "@hyperframes/core
 import { elementVolume } from "./storedVolume";
 import { HF_COLOR_GRADING_ATTR } from "@hyperframes/core/color-grading";
 import { HF_AUDIO_CARVE_ATTR } from "@hyperframes/core/audio-carve";
-import { committedClipPath } from "../../components/editor/cropPresetStore";
+import { committedClipPath } from "../../components/editor/committedClipPath";
 import {
   type AttrReader,
   clampPlaybackRate,
@@ -131,6 +132,10 @@ export function furthestClipEndFromDocument(doc: Document | null | undefined): n
     maxEnd = Math.max(maxEnd, start + duration);
   }
   return maxEnd;
+}
+
+export function readRootDeclaredDuration(doc: Document | null | undefined): number {
+  return readDurationAttribute(doc?.querySelector("[data-composition-id]"));
 }
 
 export function readTimelineDurationFromDocument(doc: Document | null | undefined): number {
@@ -424,12 +429,14 @@ export function runtimeAudioId(element: { domId?: string | null }): string | nul
  */
 export function deriveTimelineStoreKey(params: {
   domId?: string;
+  hfId?: string;
   selector?: string;
   selectorIndex?: number;
   sourceFile?: string;
 }): string | undefined {
-  if (!params.domId && !params.selector) return undefined;
-  return buildTimelineElementKey({ id: "", fallbackIndex: 0, ...params });
+  const domId = params.domId || params.hfId;
+  if (!domId && !params.selector) return undefined;
+  return buildTimelineElementKey({ id: "", fallbackIndex: 0, ...params, domId });
 }
 
 /**
@@ -449,30 +456,6 @@ function getTimelineDomNodes(doc: Document): Element[] {
   return Array.from(doc.querySelectorAll("[data-start]")).filter(
     (node) => node !== rootComp && !isTimelineIgnoredElement(node),
   );
-}
-
-function numbersNearlyEqual(a: number, b: number): boolean {
-  return Math.abs(a - b) < 0.001;
-}
-
-const MANIFEST_CLIP_ATTRS: ReadonlyArray<[string, (clip: ClipManifestClip) => number]> = [
-  ["data-start", (clip) => clip.start],
-  ["data-duration", (clip) => clip.duration],
-  ["data-track-index", (clip) => clip.track],
-];
-
-function nodeMatchesClipTag(node: Element, clip: ClipManifestClip): boolean {
-  return !clip.tagName || node.tagName.toLowerCase() === clip.tagName.toLowerCase();
-}
-
-function nodeMatchesManifestClip(node: Element, clip: ClipManifestClip): boolean {
-  if (!nodeMatchesClipTag(node, clip)) return false;
-  // An attribute only constrains the match when it parses to a finite number:
-  // missing or garbled reads as "unknown", not "mismatch".
-  return MANIFEST_CLIP_ATTRS.every(([attr, expected]) => {
-    const actual = Number.parseFloat(node.getAttribute(attr) ?? "");
-    return !Number.isFinite(actual) || numbersNearlyEqual(actual, expected(clip));
-  });
 }
 
 /** Whether `node` sits in the composition the clip was read from, the chain the runtime records outermost first
@@ -526,25 +509,20 @@ export function findTimelineDomNodeForClip(
   clip: ClipManifestClip,
   fallbackIndex: number,
   usedNodes = new Set<Element>(),
-  getCandidates = () => getTimelineDomNodes(doc),
+  getCandidates = () => indexTimelineNodes(getTimelineDomNodes(doc)),
 ): Element | null {
   const byIdentity = findTimelineDomNode(doc, clip);
   if (byIdentity && !usedNodes.has(byIdentity) && nodeMatchesClipTag(byIdentity, clip))
     return byIdentity;
 
-  const candidates = getCandidates().filter((node) => !usedNodes.has(node));
-  const exact = candidates.find((node) => nodeMatchesManifestClip(node, clip));
-  if (exact) return exact;
-
-  const positional = candidates[fallbackIndex];
-  return positional && nodeMatchesClipTag(positional, clip) ? positional : null;
+  return matchTimelineNode(getCandidates(), clip, usedNodes, fallbackIndex);
 }
 
 /** One synchronous hydration pass: snapshot only on a miss, never across reloads. */
 export function createTimelineDomNodeResolver(doc: Document) {
-  let candidates: Element[] | undefined;
+  let candidates: ReturnType<typeof indexTimelineNodes> | undefined;
   const usedNodes = new Set<Element>();
-  const getCandidates = () => (candidates ??= getTimelineDomNodes(doc));
+  const getCandidates = () => (candidates ??= indexTimelineNodes(getTimelineDomNodes(doc)));
   return (clip: ClipManifestClip, index: number): Element | null => {
     const node = findTimelineDomNodeForClip(doc, clip, index, usedNodes, getCandidates);
     if (node) usedNodes.add(node);

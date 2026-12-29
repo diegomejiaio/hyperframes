@@ -4,7 +4,11 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The frame's real runtime agent, serving the opaque frame from this document.
-import { installMarkedEditingAgent } from "../../../core/src/runtime/editingAgent.test-helpers";
+import {
+  installMarkedEditingAgent,
+  offeredPort,
+} from "../../../core/src/runtime/editingAgent.test-helpers";
+import { openPreviewPortsForTests } from "../player/lib/previewChannel";
 import { detachedFakeIframe } from "../player/hooks/timelinePlayerTestHarness";
 import {
   findPreviewElementForSelection,
@@ -41,15 +45,8 @@ function opaqueFrame(): HTMLIFrameElement {
       throw new DOMException("blocked", "SecurityError");
     },
   });
-  const parent = {
-    postMessage: (data: unknown, _origin: string, ports: MessagePort[]) =>
-      window.dispatchEvent(
-        new MessageEvent("message", { source: frame as unknown as Window, data, ports }),
-      ),
-  } as unknown as Window;
-  const agent = installMarkedEditingAgent(parent);
-  frame.postMessage = (data: unknown) =>
-    window.dispatchEvent(new MessageEvent("message", { source: parent, data }));
+  const agent = installMarkedEditingAgent();
+  closers.push(openPreviewPortsForTests(iframe, offeredPort));
   closers.push(() => agent.dispose());
   return iframe;
 }
@@ -159,7 +156,7 @@ function panelFields(
 function heldSave() {
   const lands: Array<() => void> = [];
   const persist = vi.fn<PersistDomEditOperations>(
-    () => new Promise<void>((resolve) => lands.push(resolve)),
+    () => new Promise<undefined>((resolve) => lands.push(() => resolve(undefined))),
   );
   return { persist, land: () => lands.splice(0).forEach((resolve) => resolve()) };
 }
@@ -215,6 +212,58 @@ describe.each(MODES)("the property panel's typed fields in a %s preview", (mode)
     expect(persist).toHaveBeenCalledTimes(5);
   });
 
+  it.each(["original", null])("restores %s after a dial release fails", async (saved) => {
+    const { card, iframe, selection } = await cardIn(
+      mode,
+      `<audio id="card"${saved ? ` data-fx-chain="${saved}"` : ""}></audio>`,
+    );
+    const persist = vi.fn<PersistDomEditOperations>(async () => {
+      throw new Error("disk full");
+    });
+    const fields = attributeCommits(iframe, selection, persist);
+    const attr = "data-fx-chain";
+    for (const move of ["first", "last"]) {
+      await act(() =>
+        fields.handleDomAttributeLiveCommit(attr, move, undefined, { previewOnly: true }),
+      );
+      await vi.waitFor(() => expect(card.getAttribute(attr)).toBe(move));
+    }
+    expect(persist).not.toHaveBeenCalled();
+    await act(() => fields.handleDomAttributeQuietCommit(attr, "last"));
+    expect(persist).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(card.getAttribute(attr)).toBe(saved));
+  });
+
+  it.each([true, false])("keeps a newer drag over an earlier release (saved %s)", async (saved) => {
+    const { card, iframe, selection } = await cardIn(
+      mode,
+      '<audio id="card" data-fx-chain="original"></audio>',
+    );
+    let finish = () => {};
+    const persist = vi
+      .fn<PersistDomEditOperations>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve, reject) => {
+            finish = () => (saved ? resolve(undefined) : reject(new Error("disk full")));
+          }),
+      )
+      .mockRejectedValueOnce(new Error("disk full"));
+    const fields = attributeCommits(iframe, selection, persist);
+    const attr = "data-fx-chain";
+    const move = (value: string) =>
+      fields.handleDomAttributeLiveCommit(attr, value, undefined, { previewOnly: true });
+    await move("first");
+    const first = fields.handleDomAttributeQuietCommit(attr, "first");
+    await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(1));
+    const second = move("second");
+    finish();
+    await Promise.all([first, second]);
+    await vi.waitFor(() => expect(card.getAttribute(attr)).toBe("second"));
+    await fields.handleDomAttributeQuietCommit(attr, "second");
+    await vi.waitFor(() => expect(card.getAttribute(attr)).toBe(saved ? "first" : "original"));
+  });
+
   it("puts typed style and attribute fields back when their saves fail", async () => {
     const { card, iframe, selection } = await cardIn(
       mode,
@@ -248,7 +297,7 @@ describe.each(MODES)("the property panel's typed fields in a %s preview", (mode)
     let fail = (_error: Error) => {};
     const persist = vi
       .fn<PersistDomEditOperations>(async () => undefined)
-      .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (fail = reject)));
+      .mockImplementationOnce(() => new Promise<never>((_resolve, reject) => (fail = reject)));
     const fields = panelFields(iframe, selection, persist);
     const first = act(() => fields.handleDomHtmlAttributeCommit("title", "first"));
     await settle();
@@ -267,7 +316,7 @@ describe("DOM edit commits in a sealed preview", () => {
     const { iframe, selection } = await sealedCard(`<div id="card">Hi</div>`);
     let land = () => {};
     const persist = vi.fn<PersistDomEditOperations>(
-      () => new Promise<void>((resolve) => (land = resolve)),
+      () => new Promise<undefined>((resolve) => (land = () => resolve(undefined))),
     );
     const saved = commitDomStyles(styleContext(iframe, persist), selection, {
       "clip-path": "inset(0px 40px 0px 0px)",

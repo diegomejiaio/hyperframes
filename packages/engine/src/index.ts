@@ -58,10 +58,23 @@ export type {
 
 // ── Configuration ──────────────────────────────────────────────────────────────
 export {
+  capturePlanOf,
+  ENGINE_CONFIG_ROLES,
+  isKeyedSetting,
+  withCapturePlan,
+  type CapturePlan,
+  type ConfigRole,
+} from "./configRoles.js";
+export {
   resolveConfig,
+  resolveCaptureOverrides,
+  withCaptureDefaults,
+  readCaptureOverrides,
+  CAPTURE_OVERRIDE_DEFAULTS,
   resolvePageNavigationTimeout,
   resolveRestrictPageNetwork,
   validateEngineConfigSnapshot,
+  parseEngineConfigSnapshot,
   DEFAULT_CONFIG,
   scaleProtocolTimeoutForComposition,
   shouldClampToScreenshotForConcreteGpu,
@@ -70,6 +83,7 @@ export {
   resolveExtractCacheDir,
   defaultExtractCacheDir,
   EXTRACT_CACHE_DIR_DISABLED_ALIASES,
+  type CaptureOverrides,
   type EngineConfig,
   type ExtractCacheDirResolution,
 } from "./config.js";
@@ -77,11 +91,16 @@ export {
   SDR_RGB_TO_BT709_FILTER,
   SDR_RGB_TO_TAGGED_BT709_FILTER,
 } from "./utils/sdrCaptureColor.js";
+export { SourceFileChangedError, SourceFilesError } from "./utils/sourceFileChanged.js";
+export { beginFrameRunsOn } from "./services/beginFramePlatform.js";
 export {
   DEFAULT_VP9_CPU_USED,
   MAX_VP9_CPU_USED,
   MIN_VP9_CPU_USED,
   normalizeVp9CpuUsed,
+  DEFAULT_VP9_DEADLINE,
+  isVp9DeadlineSetting,
+  type Vp9DeadlineSetting,
 } from "./services/vp9Options.js";
 export {
   getCgroupMemoryLimitMb,
@@ -104,8 +123,11 @@ export {
   closeBrowserPool,
   resolveHeadlessShellPath,
   resolveBrowserGpuMode,
+  isSoftwareWebGlRenderer,
+  openHardwareWebGlPage,
   probedHardwareGpu,
   buildChromeArgs,
+  DISABLE_FRAME_RATE_LIMIT_FLAG,
   compositionRequiresWebGpu,
   assertWebGpuAdapterAvailable,
   usesSoftwareWebGpu,
@@ -134,6 +156,7 @@ export {
 export { forcePreservedDrawingBuffer } from "./services/drawElementService.js";
 export {
   createCaptureSession,
+  createStaticVerificationPage,
   initializeSession,
   closeCaptureSession,
   captureFrame,
@@ -156,6 +179,7 @@ export {
   percentileOf,
   prepareCaptureSessionForReuse,
   deriveBeginFrameProbeTimeTicks,
+  BeginFrameWarmupError,
   type CaptureSession,
   isTransientBrowserError,
   isMemoryExhaustionError,
@@ -164,6 +188,7 @@ export {
   type StaticVerificationOutcome,
   VfxFailureError,
   ImageMissingFromFrameError,
+  PageNotReadyError,
   waitForImagesReady,
   evaluateHfDiagnostic,
   buildZeroDurationDiagnostic,
@@ -171,12 +196,30 @@ export {
   readChromeCpuSeconds,
 } from "./services/frameCapture.js";
 export {
+  ownerFilesOf,
+  RENDER_FOLDERS,
+  withOwnerFiles,
+  withOwnerPaths,
+} from "./services/ownerFiles.js";
+export { pageText, shownFile, shownText, urlsIn } from "./utils/withoutFileNames.js";
+export { answerPageDialogs } from "./services/openPage.js";
+export {
   CaptureFailure,
   classifyCaptureFailure,
+  isCompositionScriptStartupError,
   isFatalCaptureFailure,
+  isPageBusyOnly,
+  isTransientScreenshotRefusal,
   type CaptureFailureKind,
   type CaptureWorkerDiagnostic,
 } from "./services/captureFailure.js";
+export {
+  PageScriptBusyError,
+  isPageScriptBusyError,
+  sessionFailure,
+  settlePageResponsivenessFailure,
+} from "./services/pageResponsiveness.js";
+export { createStallClock, type StallClock } from "./utils/stallClock.js";
 export {
   createChromeMemorySampler,
   type ChromeMemoryStats,
@@ -203,6 +246,10 @@ export {
 } from "./services/screenshotService.js";
 
 // ── Encoding ───────────────────────────────────────────────────────────────────
+export {
+  describeVideoEncoderArgs,
+  type VideoEncoderSettings,
+} from "./services/videoEncoderSettings.js";
 export { concatListInputArgs, concatListText } from "@hyperframes/parsers/ff-binaries";
 export {
   buildEncoderArgs,
@@ -213,6 +260,7 @@ export {
   encodeFramesChunkedConcat,
   muxVideoWithAudio,
   applyFaststart,
+  mp4IndexRoom,
   packageHls,
   detectGpuEncoder,
   getCachedGpuEncoder,
@@ -236,10 +284,13 @@ export type { EncoderOptions, EncodeResult, MuxResult } from "./services/chunkEn
 export {
   spawnStreamingEncoder,
   createFrameReorderBuffer,
+  createOrderedFrameDrainQueue,
   type StreamingEncoder,
   type StreamingEncoderOptions,
   type StreamingEncoderResult,
   type FrameReorderBuffer,
+  type OrderedFrameDrainQueue,
+  type OrderedFrameDrainQueueOptions,
 } from "./services/streamingEncoder.js";
 export {
   spawnChunkStreamingEncoder,
@@ -279,6 +330,7 @@ export {
   FrameLookupTable,
   analyzeClipMediaFit,
   classifyVideoExtractionError,
+  videoExtractionSourceLabel,
   isVideoSourceExtractionError,
   runVideoExtractionWithRetry,
   safeVideoExtractionSourceIdentity,
@@ -334,7 +386,11 @@ export {
   videoAudioId,
 } from "./services/audioMixer.js";
 export { audioFailureDiagnostics } from "./services/audioFailureDiagnostic.js";
-export { cloneCaptureWarning, cloneCaptureWarnings } from "./services/captureWarning.js";
+export {
+  cloneCaptureWarning,
+  cloneCaptureWarnings,
+  redactCaptureWarnings,
+} from "./services/captureWarning.js";
 export { boundedPageText, retainCapturePerf } from "./services/pageTextBounds.js";
 export type {
   AudioElement,
@@ -357,6 +413,7 @@ export {
   verifyDiskDrawElementSamples,
   distributeFrames,
   distributeFramesInterleaved,
+  resolveInterleaveBlockSize,
   executeParallelCapture,
   mergeWorkerFrames,
   getSystemResources,
@@ -391,6 +448,7 @@ export {
   assertSwiftShader,
   readWebGlVendorInfo,
   SwiftShaderAssertionError,
+  NoWebGlContextError,
   BROWSER_GPU_NOT_SOFTWARE,
 } from "./utils/assertSwiftShader.js";
 
@@ -402,7 +460,9 @@ export {
 
 export {
   answerOwnLoopbackHostOnly,
+  answerPageLoadsFromOwnOriginOnly,
   isOwnLoopbackHost,
+  refuseSignInReturns,
   SAME_ORIGIN_FRAMING_HEADERS,
 } from "./utils/loopbackOnly.js";
 
@@ -411,6 +471,7 @@ export { createConcurrencyLimit } from "./utils/concurrencyLimit.js";
 
 export {
   extractMediaMetadata,
+  probeImageColorSpaceFast,
   displaySize,
   extractVideoMetadata,
   extractFinalVideoFrameTimestamp,
@@ -420,6 +481,7 @@ export {
   PROBE_FACTS_VERSION,
   buildProbeFactsText,
   probeMediaProfile,
+  isMediaInputRejected,
   isStructurallyIncompletePngError,
   runFfprobe,
   analyzeKeyframeIntervals,
@@ -429,7 +491,17 @@ export {
   type KeyframeAnalysis,
 } from "./utils/ffprobe.js";
 
+export { FfprobeInterruptedError } from "./utils/ffprobeInterruption.js";
 export { urlInputArgs, withPublicOnlyProxy } from "./utils/urlInput.js";
+export {
+  assertSourceEtag,
+  currentSourceEtags,
+  InvalidSourceEtagError,
+  SourceFileMissingError,
+  SourceUrlRefusedError,
+  withSourceEtags,
+  type SourceEtag,
+} from "./utils/sourceEtags.js";
 
 export { mediaIdPathSegment } from "./utils/mediaPathSegment.js";
 
@@ -476,7 +548,7 @@ export {
   type RunFfmpegResult,
 } from "./utils/runFfmpeg.js";
 export { aacSegmentCount, encodeAac } from "./services/aacEncode.js";
-export { applyAudioFxChain } from "./services/audioFxRender.js";
+export { applyAudioFxChain, AudioFxRenderError } from "./services/audioFxRender.js";
 export {
   ManagedChildProcess,
   type ManagedChildProcessOptions,
@@ -498,6 +570,7 @@ export {
 } from "./utils/processTracker.js";
 export { renameWithRetry, renameWithRetryAsync } from "@hyperframes/core/rename-retry";
 export { removeScratch, collectScratchLeftovers } from "@hyperframes/core/remove-scratch";
+export { retrySpawnWhileLocked } from "./utils/spawnLockRetry.js";
 
 // drawElement self-verify comparison — shared by the streaming drain
 // (producer) and the parallel disk-path verify (parallelCoordinator).
@@ -509,6 +582,11 @@ export {
   blitRgba8OverRgb48le,
   blitRgb48leRegion,
   blitRgb48leAffine,
+  alphaPlaneToGrey,
+  greyToAlphaPlane,
+  premultipliedToRgba64le,
+  splitRgba64le,
+  type AlphaPlane,
   parseTransformMatrix,
   roundedRectAlpha,
   resampleRgb48leObjectFit,

@@ -2,10 +2,11 @@
 
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { makeSelection, installReactActEnvironment } from "../../hooks/domSelectionTestHarness";
 import { watchPreviewFrame } from "../../player/lib/bridgePlayback";
 import { queryPreviewElements } from "../../player/lib/previewElements";
+import { watchStudioNavigations } from "../../player/lib/previewChannel";
 import { detachedFakeIframe } from "../../player/hooks/timelinePlayerTestHarness";
 import type { DomEditSelection } from "./domEditing";
 import { orientedGroupAwareOverlayRect, type OverlayRect } from "./domEditOverlayGeometry";
@@ -14,7 +15,8 @@ import {
   type GestureState,
   type UseDomEditOverlayGesturesOptions,
 } from "./domEditOverlayGestures";
-import { createPreviewGestureStarts } from "./previewGestureStarts";
+import { createPreviewGestureStarts, PRESS_WAIT_MAX_MS } from "./previewGestureStarts";
+import { giveUpOnPreviewChange } from "../../player/previewReloading";
 import { standInHandle } from "./previewSelection";
 import { useDomEditOverlayRects } from "./useDomEditOverlayRects";
 import { sealedPreviewFrame } from "../../player/lib/sealedPreviewFrame.test-helpers";
@@ -364,7 +366,7 @@ describe("overlay rects on an opaque frame match a scriptable one", () => {
 });
 
 /** A sealed frame whose runtime never answers, as a frame the page has dropped. */
-function silentFrame() {
+function silentFrame({ loaded = true } = {}) {
   const frameWindow = new Proxy({ postMessage() {} } as Record<string, unknown>, {
     get: (target, key) => {
       if (key === "postMessage") return target.postMessage;
@@ -373,6 +375,10 @@ function silentFrame() {
   });
   const iframe = detachedFakeIframe(frameWindow);
   Object.defineProperty(iframe, "contentDocument", { value: null });
+  // Studio's write, and unless still loading, that write's load with no runtime port.
+  onTestFinished(watchStudioNavigations(iframe));
+  iframe.setAttribute("src", "/api/projects/demo/preview");
+  if (loaded) queueMicrotask(() => iframe.dispatchEvent(new Event("load")));
   return sized(iframe, [100, 50, 960, 540]) as HTMLIFrameElement;
 }
 
@@ -437,6 +443,7 @@ describe("a press held across a preview change on an opaque frame", () => {
       onBlockedMoveRef: { current: vi.fn() },
     } as unknown as UseDomEditOverlayGesturesOptions;
     const starts = createPreviewGestureStarts(opts, vi.fn(), vi.fn());
+    closers.push(() => starts.endWaitingPress());
     const down = {
       pointerId: 1,
       clientX: 5,
@@ -700,6 +707,31 @@ describe("a press held across a preview change on an opaque frame", () => {
     expect(opts.overlayRectRef.current).toEqual(drawn);
   });
 
+  it("holds a second press on what the first one changed, though both waited too long", async () => {
+    const turned = makeSelection("turned", document.getElementById("turned")!);
+    press.changing = true;
+    press.start.mockClear();
+    const { starts, down } = pressOn(turned, {
+      iframe: opaqueFrame(),
+      overlayRect: null,
+      box: null,
+    });
+    const pointer = down as unknown as React.PointerEvent<HTMLElement>;
+    starts.startGesture("drag", pointer);
+    starts.startGesture("drag", pointer);
+    const later = performance.now() + PRESS_WAIT_MAX_MS + 1;
+    const clock = vi.spyOn(performance, "now").mockReturnValue(later);
+    onTestFinished(() => clock.mockRestore());
+    // The stuck change is given up; the first press then sends a change of its own, too new to give up on.
+    vi.mocked(giveUpOnPreviewChange).mockImplementationOnce(() => void (press.changing = false));
+    press.start.mockImplementationOnce(() => (press.changing = true));
+    await vi.waitFor(() => expect(press.start).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(press.start).toHaveBeenCalledOnce();
+    press.changing = false;
+    await vi.waitFor(() => expect(press.start).toHaveBeenCalledTimes(2));
+  });
+
   // fails without the fix: the second press measured its box from the first drag; refused, it went back 30 px off.
   it("puts the box back on the layer when two presses in a row go unanswered", async () => {
     const turned = makeSelection("turned", document.getElementById("turned")!);
@@ -759,7 +791,7 @@ describe("a press held across a preview change on an opaque frame", () => {
     const turned = document.getElementById("turned")!;
     const drawn = { left: 1, top: 2, width: 3, height: 4 } as OverlayRect;
     const { opts, overlay } = await pressDuringChange(makeSelection("turned", turned), {
-      iframe: silentFrame(),
+      iframe: silentFrame({ loaded: false }),
       overlayRect: drawn,
     });
     await new Promise((resolve) => setTimeout(resolve, 50));

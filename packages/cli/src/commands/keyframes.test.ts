@@ -22,7 +22,7 @@ import {
   singleFileStage,
   surfaceComposition,
 } from "./keyframes.js";
-import { ensureShotOutputDir } from "./motionShot.js";
+import { ensureShotOutputDir, saveShot } from "./motionShot.js";
 
 // citty types `args` as Resolvable<ArgsDef> (object | promise | thunk); this
 // command always uses a static object, same narrowing as assertKnownFlags.
@@ -181,12 +181,203 @@ describe("keyframes shot output", () => {
     );
   });
 
+  it("keeps included scenes and their aliases out of the shot destination", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-shot-mount-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const index = join(dir, "index.html");
+    const scene = join(dir, "scene.html");
+    const inner = join(dir, "inner.html");
+    const alias = join(dir, "alias.png");
+    writeFileSync(index, '<div data-composition-src="scene.html"></div>');
+    writeFileSync(scene, '<template><div data-composition-src="inner.html"></div></template>');
+    writeFileSync(inner, "<template>Keep this scene</template>");
+    linkSync(inner, alias);
+
+    for (const output of [scene, inner, alias]) {
+      expect(() => ensureShotOutputDir(output, index)).toThrow(/must not overwrite/);
+    }
+    const previous = join(dir, "prior.png");
+    writeFileSync(previous, "Old picture");
+    expect(() => ensureShotOutputDir(previous, index)).not.toThrow();
+  });
+
+  it.each(["/my scene.html", "my%20scene.html"])(
+    "protects the original scene mounted as %s before capture",
+    async (src) => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-shot-url-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const scene = join(dir, "my scene.html");
+      const html = "<template>Keep this scene</template>";
+      writeFileSync(
+        join(dir, "index.html"),
+        wrap("").replace("</body>", `<div data-composition-src="${src}"></div></body>`),
+      );
+      writeFileSync(scene, html);
+      const compiler = await import("@hyperframes/core/compiler");
+      const bundle = vi
+        .spyOn(compiler, "bundleToSingleHtml")
+        .mockRejectedValue(new Error("capture started"));
+      onTestFinished(() => bundle.mockRestore());
+
+      await expect(
+        runCommand(keyframesCommand, { rawArgs: [dir, "--shot", scene, "--ghost"] }),
+      ).rejects.toThrow(/must not overwrite/);
+      expect(bundle).not.toHaveBeenCalled();
+      expect(readFileSync(scene, "utf8")).toBe(html);
+    },
+  );
+
+  it.each([
+    ["index.html", false],
+    ["scenes/outer.html", false],
+    ["index.html", true],
+    ["scenes/outer.html", true],
+  ] as const)(
+    "protects %s when targeting a nested scene directly (nested index: %s)",
+    async (destination, nestedIndex) => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-shot-nested-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      mkdirSync(join(dir, "scenes"));
+      if (nestedIndex) writeFileSync(join(dir, "scenes", "index.html"), wrap(""));
+      const inner = join(dir, "scenes", "inner.html");
+      const output = join(dir, destination);
+      writeFileSync(
+        join(dir, "index.html"),
+        wrap("").replace("</body>", '<div data-composition-src="scenes/outer.html"></div></body>'),
+      );
+      writeFileSync(
+        join(dir, "scenes", "outer.html"),
+        '<template><div data-composition-src="scenes/inner.html"></div></template>',
+      );
+      writeFileSync(
+        inner,
+        '<template><div data-composition-id="inner" data-duration="2">Keep</div></template>',
+      );
+      const original = readFileSync(output);
+      const compiler = await import("@hyperframes/core/compiler");
+      const bundle = vi
+        .spyOn(compiler, "bundleToSingleHtml")
+        .mockRejectedValue(new Error("capture started"));
+      onTestFinished(() => bundle.mockRestore());
+
+      await expect(
+        runCommand(keyframesCommand, { rawArgs: [inner, "--shot", output, "--ghost"] }),
+      ).rejects.toThrow(/must not overwrite/);
+      expect(bundle).not.toHaveBeenCalled();
+      expect(readFileSync(output)).toEqual(original);
+    },
+  );
+
+  it("keeps existing HTML files outside the selected project intact", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-shot-page-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const page = join(dir, "notes.HTM");
+    writeFileSync(page, "Keep this page");
+    expect(() => ensureShotOutputDir(page)).toThrow(/must not overwrite/);
+    expect(readFileSync(page, "utf8")).toBe("Keep this page");
+  });
+
+  it.each(["new.html", "preview.HTM", "page.HtMl.", "page.htm . "])(
+    "refuses a new screenshot named %s before creating its folder",
+    (name) => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-shot-name-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const output = join(dir, "missing", name);
+      expect(() => ensureShotOutputDir(output)).toThrow(/Choose a separate .png path/);
+      expect(existsSync(join(dir, "missing"))).toBe(false);
+    },
+  );
+
+  it("keeps a page saved during capture but still replaces a previous picture", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-shot-late-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const page = join(dir, "late.html");
+    const picture = join(dir, "shot.png");
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+    writeFileSync(page, "Saved during capture");
+    expect(() => saveShot(page, png)).toThrow(/Choose a separate .png path/);
+    expect(readFileSync(page, "utf8")).toBe("Saved during capture");
+
+    writeFileSync(picture, "Old picture");
+    saveShot(picture, png);
+    expect(readFileSync(picture)).toEqual(png);
+  });
+
   it("creates a missing parent directory before writing --shot", () => {
     const projectDir = mkdtempSync(join(tmpdir(), "hf-keyframes-shot-dir-"));
     onTestFinished(() => rmSync(projectDir, { recursive: true, force: true }));
     const outputDir = join(projectDir, "nested", "proofs");
     ensureShotOutputDir(join(outputDir, "shot.png"));
     expect(existsSync(outputDir)).toBe(true);
+  });
+});
+
+describe("keyframes with several timelines in one file", () => {
+  // fails without the fix: only the first (empty) timeline was read, so nothing surfaced.
+  it("surfaces the tweens of every timeline, not just the first", () => {
+    const html = wrap(`
+      const grainTl = gsap.timeline({ paused: true });
+      window.__timelines["grain"] = grainTl;
+      const tl = gsap.timeline({ paused: true });
+      tl.to("#dot", { x: 100, duration: 1 }, 0);
+      tl.to("#dot", { x: 200, duration: 1 }, 2);
+      window.__timelines["main"] = tl;
+    `);
+    const { tweens } = surfaceComposition(html, "index.html", "index.html");
+    expect(tweens.map((t) => [t.target, t.start])).toEqual([
+      ["#dot", 0],
+      ["#dot", 2],
+    ]);
+  });
+
+  it("places a nested timeline at its add() position and leaves an unknown one unplaced", () => {
+    const html = wrap(`
+      const tl = gsap.timeline({ paused: true });
+      const scene = gsap.timeline();
+      scene.to("#dot", { x: 100, duration: 1 }, 0.5);
+      const later = gsap.timeline();
+      later.to("#box", { y: 50, duration: 1 }, 0);
+      tl.add(scene, 3);
+      tl.add(later, "outro");
+      window.__timelines["main"] = tl;
+    `);
+    const { tweens } = surfaceComposition(html, "index.html", "index.html");
+    expect(tweens.map((t) => [t.target, t.start])).toEqual([
+      ["#dot", 3.5],
+      ["#box", null],
+    ]);
+  });
+});
+
+describe("keyframes past the timeline read limit", () => {
+  const manyTimelines = wrap(
+    Array.from(
+      { length: 70 },
+      (_, n) => `const t${n} = gsap.timeline(); t${n}.to("#dot", { x: ${n} }, 0);`,
+    ).join("\n"),
+  );
+
+  it("counts the timelines it did not read", () => {
+    const cmp = surfaceComposition(manyTimelines, "index.html", "index.html");
+    expect(cmp.timelinesNotFullyRead).toBe(6);
+    expect(cmp.tweens).toHaveLength(64);
+  });
+
+  it.each([
+    [["--json"], (output: string) => JSON.parse(output).compositions[0].timelinesNotFullyRead],
+    [[], (output: string) => /\d+ timelines not fully read/.exec(output)?.[0]],
+  ])("says so in the output with %j", async (flags, read) => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-keyframes-limit-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const source = join(dir, "index.html");
+    writeFileSync(source, manyTimelines);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    onTestFinished(() => log.mockRestore());
+
+    await runCommand(keyframesCommand, { rawArgs: [source, ...flags] });
+
+    const output = log.mock.calls.map((args) => args.join(" ")).join("\n");
+    expect(read(output)).toBe(flags.length > 0 ? 6 : "6 timelines not fully read");
   });
 });
 
